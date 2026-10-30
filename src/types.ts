@@ -126,6 +126,8 @@ export interface EgoContext {
 /** Resolved (post-defaults) runtime config — the canonical key set. */
 export interface ResolvedConfig {
   isolateSpaces: boolean
+  /** True = each DSH session gets its own task space; false = one shared space. */
+  sessionScopedSpaces: boolean
   /** Minutes without an ego_* call before the backing browser is auto-stopped. 0 = off. */
   idleTimeoutMin: number
   /** True = the live frame relay (ego-cast worker + cast routes) is turned off entirely. */
@@ -151,6 +153,12 @@ export interface ResolvedConfig {
   githubMirror: string
   egoCliArgs: string
   chromeArgs: string
+  /** Fixed CSS viewport width applied to every agent page via CDP emulation. 0 = off. */
+  viewportWidth: number
+  /** Fixed CSS viewport height applied to every agent page via CDP emulation. 0 = off. */
+  viewportHeight: number
+  /** Device pixel ratio for the fixed viewport. 0 = the browser's own. */
+  deviceScaleFactor: number
 }
 
 /** Raw composition-layer config (may contain legacy / extra keys). */

@@ -2,6 +2,52 @@
 
 所有对用户可见的变更集中在各版本号下。格式遵循 [Keep a Changelog](https://keepachangelog.com/)，版本语义遵循 [SemVer](http://semver.org/)。
 
+## [0.9.7-fix1] - 2026-10-30 — 吸收上游 v0.9.7
+
+- 吸收上游 v0.9.5–v0.9.7 的运行时、会话空间、交付物和观察窗更新。
+- 保留上游尚未覆盖的侧栏 ghost-drag guard 及其回归、注入 platform 和原生路径测试修复。
+- 重新构建 lib/bin，使用 npm pack 并检查 wrapper 执行权限；节点验收单独记录。
+
+## [0.9.7] - 2026-10-29 — egoBin 运行时选型 / 官方 ego lite 文档 / ego_tabs 能力降级
+
+### 修复
+- **`egoBin` 填官方 `.exe` 时给出可执行错误（#87）**：插件以 `node <egoBin>` 启动运行时，官方 `ego-browser.exe` 不能直接使用。`validateEgoBinPath()` 现在拒绝 `.exe/.cmd/.bat`，在工具执行前返回“需要 Node 脚本或 .mjs 桥”的明确提示；`.mjs/.js/.cjs`/无扩展名脚本不受影响。
+- **`ego_tabs` 对运行时能力做降级（#87）**：`list/switch` 检查 `browser.listTabs/switchTab`，`open` 检查 `ego.createTab`，`close` 检查 `browser.closeTab`；官方 ego lite 或精简桥缺少 API 时返回 `runtime capability missing: …`，不再抛 ReferenceError/TypeError。
+
+### 新增
+- **设置页 `egoBin` 字段**：可直接填 Node 运行时脚本路径；留空使用内置运行时。`ego_doctor` 增加 `egoBin kind` 与无效时的 warning。
+
+### 文档
+- README 新增「运行时选型：内置运行时 vs 官方 ego lite」：两条线的定位、`--serve`/`waitForResponse` 缓冲/元素级截图/`ego_tabs` 能力差异、桥接示例与“只能补 `ego` 方法、不能整体替换”的注意事项。
+- Windows 内置运行时 `Chrome came up ... no WebSocket URL` 排查清单；`cpu-features`/`ssh2` 安装噪音说明。
+
+## [0.9.6] - 2026-10-28 — 等待响应回放 / 会话级 space / 截图卡片与人工等待
+
+### 修复
+- **`ego_wait_for_response` 看不到"已经完成"的响应**：运行时只在等待期间启用 Network 域，且只监听**未来**事件——典型场景（`page.goto()` 之后再等那次文档响应）永远匹配不到，只能干等到超时。现在：
+  - 会话 attach 时即启用 `Network.enable`（导航期间的请求因此也会被记录），并且等待结束后**不再关闭**该域，全局事件缓冲得以保留整段导航；
+  - `waitForResponse` 在等待前先**回放缓冲**：窗口从当前文档的 `Network.requestWillBeSent` 开始——该事件早于 `Page.frameNavigated`，所以不能简单地"从 frameNavigated 之后切片"（第一版就是这么错的，真机上文档响应始终匹配不到，已修正）；
+  - 新增 `includeBuffered` 选项（**默认 true**）回放当前文档已完成的请求；传 `false` 可回到 Playwright 的严格"只看未来"语义；
+  - 超时时若命中的请求由缓存提供（`Network.requestServedFromCache`，不产生网络往返），错误信息会列出具体 URL 并提示加 cache-busting 查询，而不是一句莫名的 timeout。
+- **`ego_wait_for_response` 工具**：新增 `includeBuffered` 参数（默认 true），超时 hint 补充缓存说明与"请求与等待需在同一 `ego_script`"的边界。
+
+### 新增
+- **会话级 task space（PR #85）**：新增 `sessionScopedSpaces` 设置（默认 **开**）。省略 `space` 时按 `dsh-agent-<sessionId前8位>` 解析，每个 DSH session 拥有独立的 browser context / window / tab 集合 / tab cursor，并发 session 或子 agent 不再互相抢标签、覆盖目标；显式传 `space` 仍共享。tab cursor key 也加入 session，因此关闭该设置后两个 session 仍保持各自 target。升级后首次调用会为新 space 打开一个新窗口，旧 `dsh-agent` 的标签不迁移；可设 `sessionScopedSpaces: false` 或显式 `space: "dsh-agent"` 保持旧行为。
+- **截图/下载卡片 + `ego_wait_for_human`（PR #86）**：`ego_screenshot` / `ego_download` 通过 `deliverables/presented` 事件让 Web GUI 显示可点击卡片（`deliver:false` 可关闭，best-effort）；新增 `ego_wait_for_human` 阻塞等待 CAPTCHA / 登录 / 2FA 完成（可选 `selector` 作为"已登录"信号），超时返回 `resolved:false` + 可执行提示，而不是抛错；它不是审批流程。
+
+### 测试
+- 新增 `tests/wait-for-response-buffer.test.ts`（6 项）：Network 域的启用时机、等待结束后不关闭、回放窗口包含文档请求、缓存提示文案、插件侧默认传参。
+- 真机验证（repo 运行时 + 真实 Chrome）：`page.goto()` 之后等待文档响应 → `{firstLoadMatched:true, firstStatus:200}`；`includeBuffered:false` 仍按 Playwright 语义超时。
+
+## [0.9.5] - 2026-10-27 — 滚轮修复 / 双缓冲硬化 / PR #83
+
+### 修复
+- **侧栏滚轮/触控板滚动失效（#81 回归）**：0.9.4 的 wheel 监听绑在条件渲染的语义 `<img>` 上，首帧到达前 `<img>` 不存在，one-shot effect 之后不再重绑。现在监听器挂在**始终存在的 `.dsh-ego-side-stage`** 上（`passive:false`），点击/双击/`Ctrl+滚轮` 行为不变。
+- **双缓冲 review 硬化（#82）**：冷启动/切目标时用 `liveFrameUrl` / frameCache / 当前缩略图做种子，不再清空两层导致空白；`onerror` 不再交换失败层（保留上一帧）；目标切换清理 `liveBufferPending` 并加 generation guard，防止旧页面的帧落到新页面；黑色背景移到 `.dsh-ego-side-livebox`。`maxWidthHint` 变化后重启 watch 的逻辑已在 0.9.4 提供。
+
+### 新增
+- **PR #83（社区 @mecamangeg）**：修复多标签时结构化工具总是切到第一个 tab / `ego_script` 没有 tab 选择的问题——新增 per-space tab cursor + `@@EGO_TARGET@@` side channel；`ego_navigate`/`ego_script`/`ego_cli` 支持显式 `tab`；新增 `viewportWidth` / `viewportHeight` / `deviceScaleFactor`（HiDPI 下避免移动版布局）；`ego_select` 回退 value → label → index。源码已 rebase 到 0.9.4 并用当前工具链重建，新增 25 个测试。
+
 ## [0.9.4-fix1] - 2026-10-27 — 吸收上游 v0.9.4（ghost-drag 守卫；观察窗缩放改由上游覆盖）
 
 ### 合并

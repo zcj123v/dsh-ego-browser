@@ -22,6 +22,7 @@ const encoder = z.union([
 const prefs = {
   tuiAutoOpenPanel: z.boolean().description('Open the TUI Agent Browser panel on the first ego_* call. Default off; activity still appears in the badge and status.'),
   isolateSpaces: z.boolean().description('Space isolation: false = persistent profile (keep logins across restarts); true = isolated sandbox.'),
+  sessionScopedSpaces: z.boolean().description('Give each DSH session its own task space (dsh-agent-<session>) so concurrent sessions and subagents do not share tabs or steal each other\'s active tab. Off = one shared space.'),
   idleTimeoutMin: z.number().min(0).max(1440).step(1).description('Auto-stop the backing browser after N minutes without an ego_* call (0 = off). Relaunches on demand at the next call.'),
   disableFrameRelay: z.boolean().description('Disable the live frame relay (watch panel): no ego-cast worker, no screencast capture and no /api/ego stream routes. ego_* tools keep working.'),
   residentExecutor: z.boolean().description('Reuse one resident `ego-browser --serve` process across ego_* calls: the first call pays startup, later calls skip it (~16ms). Off = spawn per call. A dead resident falls back to a fresh spawn automatically.'),
@@ -43,6 +44,12 @@ const prefs = {
   // control flags are stripped (see EGO_CLI_BLOCKED / CHROME_BLOCKED below).
   egoCliArgs: z.string().description('Extra args appended to `ego-browser nodejs` argv. Takes effect on the next ego_* call.'),
   chromeArgs: z.string().description('Extra args appended to the Chrome launch argv. Takes effect on the next browser cold start (the browser is a singleton).'),
+  // Fixed viewport (issue: HiDPI hosts shrink the CSS viewport, so sites serve
+  // their collapsed mobile layout). Applied with CDP emulation on every call,
+  // because a one-shot ego process cannot keep an override alive by itself.
+  viewportWidth: z.number().min(0).max(3840).step(10).description('Fixed CSS viewport width for agent pages, e.g. 1440. 0 = use the browser window size.'),
+  viewportHeight: z.number().min(0).max(2160).step(10).description('Fixed CSS viewport height for agent pages, e.g. 900. 0 = use the browser window size.'),
+  deviceScaleFactor: z.number().min(0).max(4).step(0.25).description('Device pixel ratio for the fixed viewport. 0 = the browser default.'),
 }
 
 // `.volatile()` RETURNS A COPY (like `extra()`), so the marked schemas must be
@@ -58,12 +65,33 @@ const volatilePrefs = Object.fromEntries(
 // a schema default before the one-release migration runs.
 export const Config = z.object({
   ...volatilePrefs,
+  /** Optional Node-executable runtime script (not the official .exe). */
+  egoBin: z.string(),
   // Deprecated read-compatible keys. The settings UI only writes canonical keys.
   castFpsCap: z.number().min(0).max(60).step(1),
   screencastQuality: z.number().min(1).max(100).step(1),
   screencastMaxWidth: z.number().min(320).max(1920).step(40),
   backstopIntervalMs: z.number().min(200).max(10000).step(100),
 }) as unknown as z<Record<string, unknown>>
+
+/**
+ * `egoBin` is executed as `node <egoBin> …`; a browser executable such as the
+ * official `ego-browser.exe` cannot work directly (issue #87). Keep the check
+ * pure so settings, tools and ego_doctor can share it.
+ */
+export function validateEgoBinPath(value: string): { ok: boolean; reason?: string } {
+  const p = typeof value === 'string' ? value.trim() : ''
+  if (!p) return { ok: false, reason: 'egoBin is empty' }
+  if (/\.(exe|cmd|bat)$/i.test(p)) {
+    return {
+      ok: false,
+      reason:
+        'egoBin must be a Node-executable script (.mjs/.js/.cjs), not a Windows executable. ' +
+        'The official ego-browser.exe needs a Node bridge; use the bundled runtime or set egoBin to a .mjs bridge.',
+    }
+  }
+  return { ok: true }
+}
 
 // ── user-defined extra CLI args ─────────────────────────────────────────────
 /**
@@ -256,7 +284,17 @@ export function resolveConfig(config: RawConfig = {}): ResolvedConfig {
     // so a saved value is not silently mutated by a later blocklist change.
     egoCliArgs: typeof config.egoCliArgs === 'string' ? config.egoCliArgs : '',
     chromeArgs: typeof config.chromeArgs === 'string' ? config.chromeArgs : '',
+    // 0 = leave the browser's own viewport untouched (previous behavior). Both
+    // dimensions must be non-zero before the emulation prelude is emitted.
+    viewportWidth: finiteIn(config.viewportWidth, 0, 3840) ? config.viewportWidth : 0,
+    viewportHeight: finiteIn(config.viewportHeight, 0, 2160) ? config.viewportHeight : 0,
+    deviceScaleFactor: finiteIn(config.deviceScaleFactor, 0, 4) ? config.deviceScaleFactor : 0,
     isolateSpaces: typeof config.isolateSpaces === 'boolean' ? config.isolateSpaces : config.isolateSpaces === 'true' || config.isolateSpaces === '1' || config.isolateSpaces === 1,
+    // Default true: two sessions silently sharing one space was the root of
+    // cross-session tab theft. Explicit opt-out keeps the old shared space.
+    sessionScopedSpaces: typeof config.sessionScopedSpaces === 'boolean'
+      ? config.sessionScopedSpaces
+      : !(config.sessionScopedSpaces === 'false' || config.sessionScopedSpaces === '0' || config.sessionScopedSpaces === 0),
     idleTimeoutMin: finiteIn(config.idleTimeoutMin, 0, 1440) ? config.idleTimeoutMin : 0,
     // Default false (= frame relay ON, unchanged behavior); the switch is opt-in.
     disableFrameRelay: typeof config.disableFrameRelay === 'boolean' ? config.disableFrameRelay : config.disableFrameRelay === 'true' || config.disableFrameRelay === '1' || config.disableFrameRelay === 1,
