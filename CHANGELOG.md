@@ -2,6 +2,65 @@
 
 所有对用户可见的变更集中在各版本号下。格式遵循 [Keep a Changelog](https://keepachangelog.com/)，版本语义遵循 [SemVer](http://semver.org/)。
 
+## [0.9.11-fix1] - 2026-11-09 — 吸收上游 v0.9.11
+
+- 吸收上游 v0.9.8–v0.9.11（ego_tabs space 去重、JSON 参数归一、X display 失效检测、标签页定位、面板刷新/最大化、cast worker 状态路径与退避）。
+- 保留上游尚未覆盖的侧栏 ghost-drag guard 及回归、注入 platform 与原生路径测试修复。
+- 重新构建 lib/bin，使用 npm pack 并检查 wrapper 执行权限；节点验收单独记录。
+
+## [0.9.11] - 2026-11-06 — cast worker 状态路径修复 / macOS Cookie 诊断
+
+### 诊断
+- **macOS 27 + Chrome 156 cookie 不落盘（#93 后续）**：新增 `EGO_LINUX_USE_MOCK_KEYCHAIN=1`（或 `chromeArgs: "--use-mock-keychain"`）对照开关：macOS 上让 Chrome 使用 mock/test Keychain，用于判断实时 cookie jar 非空但 `Default/Cookies` 不变是否由登录 Keychain 引起。**默认关闭**，开启会降低静态加密强度，只建议诊断使用。
+- README 增加 macOS Cookie 落盘排查步骤，并明确 macOS 仍使用 `Default/Cookies`（不是 Windows 的 `Default/Network/Cookies`）。
+
+### 修复
+- **自定义 `EGO_LINUX_STATE_DIR` 下 cast worker 无限重启（#97）**：worker 把 `ego-cast.json` 直接写在 `$EGO_LINUX_STATE_DIR`，而插件 `castStatePath()` 又拼了一层 `ego-lite-linux`，导致永远找不到 worker → 每 8 秒重新 spawn，旧 worker 不退出、内存持续增长。现在两边统一为 `<EGO_LINUX_STATE_DIR>/ego-cast.json`；`ensureWorker()` 增加单次 in-flight 保护与 8s→16s→…→60s 指数退避，避免重复 spawn。
+
+### 测试
+- 新增 `tests/worker-state.test.ts`：自定义 state dir 路径、读取 ego-cast.json。
+- 全量：**364 passed / 7 skipped**；typecheck/build 通过。
+
+## [0.9.10] - 2026-11-06 — 标签页选择 / 脚本 space / 面板刷新与最大化
+
+### 修复
+- **`ensureRealTab` 选中 `chrome://newtab`（#92）**：没有 active 标签时，旧兜底把 `__tabs[0]`（常驻 newtab）当成真实页，`ego_script` 的 `page` 句柄指向空白页。现在统一识别 `about:/chrome:/chrome-extension:/edge:/devtools:/data:`，优先「active 且非空白」→ 非空白 → active → 第一个标签；显式 pin 仍优先。
+- **`ego_script` / `ego_cli` 没有 space（#92）**：两个脚本工具现在接受 `space` 参数，脚本前置 `taskSpaces.useOrCreate(space)`，并使用同一个 space 记录 targetId pin，和结构化工具的 target 保持一致。
+- **Windows 最小化后每次调用弹窗（#96）**：`ensureRealTab` 不再对已经 active 的标签调用 `browser.switchTab`（`Target.activateTarget` 会恢复最小化窗口）；只有 pinned/后台目标才切换。
+- **截图包含 agent 光标（#96）**：新增 `ego_screenshot({ hideCursor })`，默认 `true`：截图前临时 `ego.hideCursor()`，完成后 `ego.showCursor()`；浏览器窗口仍显示光标，PNG 不再截到它。
+- **macOS 运行时仍只认 Linux PATH（#95）**：`runtime/ego-linux/src/chrome.mjs` 的 `resolveBinary()` 在 `which` 失败后增加平台安装路径兜底——macOS `/Applications` 与 `~/Applications` 下的 Chrome/Chromium/Edge/Brave/Tungsten Edge `.app`，Windows Program Files/LocalAppData；PATH 仍优先。README 增加 macOS 官方 ego lite 桥接说明。
+- **`ego_auth_flush` 报告真实 cookie 数量（#93 诊断）**：worker `/api/flush` 现在先 `Storage.getCookies` 统计 jar，再 `Storage.flushCookies`，返回 `{total, flushed}`；不再固定 `total:0`。macOS 持久化是否落盘仍需报告者按 issue 步骤复测。另新增 macOS 的 `EGO_LINUX_USE_MOCK_KEYCHAIN=1` / `chromeArgs: "--use-mock-keychain"` 对照开关（默认关闭，会降低静态加密强度），用于判断是否 Keychain 导致 cookie 不落盘。
+
+### 新增
+- **面板刷新 / 手动网址 / 最大化（#94）**：工具栏新增「刷新」「网址」按钮，以及尺寸预设右侧的「最大化」按钮；新增 `/api/ego/navigate` 主机路由和 worker 的 `Page.reload`/`Page.navigate`；`/api/ego/window-size` 支持 `maximize`（`Browser.setWindowBounds({windowState:'maximized'})`）。
+
+### 测试
+- 扩充 `tests/tab-and-viewport.test.ts`：模拟 tab 列表验证空白 active、已 active 不切换、显式 pin；验证脚本 space 前置。
+- 新增 `tests/panel-actions.test.ts`：刷新/网址/最大化路由与 UI 接线、焦点回归、截图隐藏光标。
+- 全量：**362 passed / 7 skipped**；typecheck/build 通过。
+
+## [0.9.9] - 2026-11-03 — 登录参数归一化 / X display 存活判断
+
+### 修复
+- **`ego_login_import(source="extension")` 恒 0 条（#90）**：DSH 宿主会把 `type: "json"` 参数以 JSON 字符串交给 `execute`，旧代码的 `Array.isArray(args.domains)` 因此恒为 false，`domains` 变成空数组，扩展静默读到 0 条。新增 `parseJsonArg()` / `asStringArray()` / `asArrayArg()` 统一归一化 JSON 字符串、数组和逗号分隔值；`domains`、`ego_select.value`、`ego_drag.points`、`ego_cdp.params`、`ego_http.headers` 都走归一化。
+- **扩展 domains 语义**：省略/空 domains 现在按文档读取**全部 cookie**（`chrome.cookies.getAll({})`），不再静默导出 0 条；结果带 `warning`，面板卡片也会展示。
+- **僵尸 X display（#91）**：`displayUsable()` 现在同时检查 `/tmp/.X11-unix/X<n>` 与 `.X<n>-lock` 中的 pid 是否存活；`pickFreeDisplayNumber()` 只把 live display 算作占用。死 Xvfb 不再触发一次 20s 冷启动失败，也不会让 display 号每次重启漂移。
+
+### 测试
+- 新增 `tests/json-args.test.ts`：JSON/数组/逗号分隔归一化、domains/select/points/CDP 接线、空 domains 全量读取、0 条 warning。
+- 新增 `tests/display-usable.test.ts`：死/活 lock pid、无 socket、无 lock、僵尸 display 复用、live display 跳过。
+- `tests/login-extension.test.ts` 增加“扩展返回 0 条时 warning”用例。
+- 全量：**350 passed / 7 skipped**；typecheck/build 通过。
+
+## [0.9.8] - 2026-11-01 — ego_tabs 脚本生成的重复 space 声明
+
+### 修复
+- **`ego_tabs` 四个动作全部报 `SyntaxError: Identifier 'task' has already been declared`（#88，0.9.7 回归）**：0.9.7 给 `ego_tabs` 加能力降级守卫（#87）时，`guard()` 把 `useSpace(...)`（声明 `const task`）拼进了 `if` 分支、`else` 分支和结尾各一次，加上 action body 自带的那次，单次脚本里同一段 `const task` 出现 4 次。运行时用 `new AsyncFunction(code)` 编译 heredoc，重复的块级 `const` 在编译期就被拒绝，因此 `list/switch/open/close` 在碰到浏览器之前就失败，而其它工具不受影响（它们不经过这个 guard）。
+
+  `guard()` 现在只保留一处空格锚定：space 在守卫之前声明一次，两个分支不再重复声明。`ego_tabs` 的脚本生成同时被抽成 `tabsScript()`（`src/index.ts`），以便对生成结果做编译级单测；`runtime capability missing: …` 的 #87 文案与 `switch/open/close` 的行为保持不变。
+
+### 测试
+- 新增 `tests/tabs-script.test.ts`（13 项）：用运行时同款 `new AsyncFunction(...)` 编译四个 action 的生成脚本，断言 `const task` 恰好声明一次、守卫在声明之后、#87 能力文案齐全、缺 `targetId`/未知 action 的早退分支仍可编译。
 ## [0.9.7-fix1] - 2026-10-30 — 吸收上游 v0.9.7
 
 - 吸收上游 v0.9.5–v0.9.7 的运行时、会话空间、交付物和观察窗更新。

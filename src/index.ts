@@ -55,7 +55,7 @@ import { installEgoBrowserSettings } from './settings.ts'
 import { registerEgoBrowserGateway } from './gateway.ts'
 import { ResidentProcess, ResidentNotRunningError, type ResidentFrame } from './resident.ts'
 import { getSharedFfmpegInstallationManager } from './ffmpeg-installation.ts'
-import { SENTINEL, j, str, num, bool, readAll, SAFE_FN } from './util.ts'
+import { SENTINEL, j, str, num, bool, readAll, SAFE_FN, parseJsonArg, asStringArray } from './util.ts'
 import type { EgoContext, RawConfig, ResolvedConfig, SubprocessService, ToolExec, WebServerLike } from './types.ts'
 
 export const name = 'ego-browser'
@@ -1065,6 +1065,13 @@ export const tabParam = {
     'Optional tab targetId (from ego_tabs list). Omit to use the tab Chrome reports as active, falling back to the first real page.',
 }
 
+/** Optional `space` parameter shared by action and raw-script tools. */
+export const spaceParam = {
+  type: 'string',
+  description:
+    'Task-space name or numeric id. Omit to use this session’s own space (dsh-agent-<session>) when session-scoped spaces are on (default), otherwise the most recently opened or explicitly selected space.',
+}
+
 /**
  * Side-channel line the prelude prints with the target it actually chose.
  * The host records it per space so the NEXT call — a brand-new process — can
@@ -1203,9 +1210,18 @@ export const ensureRealTab = (preferred?: string, viewport?: ViewportSpec): stri
   return (
     `const __tabs = await browser.listTabs()\n` +
     `const __want = ${pin !== undefined ? j(pin) : 'null'}\n` +
-    `const __active = __want ? __tabs.find(t => t.targetId === __want) : __tabs.find(t => t.active === true)\n` +
-    `const __real = __active ?? __tabs.find(t => !t.url.startsWith('about:') && !t.url.startsWith('chrome://')) ?? __tabs[0]\n` +
-    `if (__real) await browser.switchTab(__real.targetId)\n` +
+    `const __blank = (u) => /^(about:|chrome:|chrome-extension:|edge:|devtools:|data:)/.test(String(u || ''))\n` +
+    `const __pinned = __want ? __tabs.find(t => t.targetId === __want) : null\n` +
+    `const __real = __pinned\n` +
+    `  ?? __tabs.find(t => t.active === true && !__blank(t.url))\n` +
+    `  ?? __tabs.find(t => !__blank(t.url))\n` +
+    `  ?? __tabs.find(t => t.active === true)\n` +
+    `  ?? __tabs[0]\n` +
+    // Do not re-activate a tab that is already active: Target.activateTarget
+    // restores a minimized Chrome window on Windows, which made every tool
+    // call pop the browser back up (#96). A pinned/background target still
+    // needs the switch.
+    `if (__real && __real.active !== true) await browser.switchTab(__real.targetId)\n` +
     `if (__real) console.log('${TARGET_MARKER}' + __real.targetId)\n` +
     // Guarded: an existing space can be tab-less (every tab closed), and cdp
     // has no session then. Skip emulation rather than failing the whole call.
@@ -1250,9 +1266,79 @@ export const viewportPrelude = (cfg: {
  * must keep working even when no browser is up.
  */
 export const rawScriptPrelude = (
-  cfg: { viewportWidth?: number; viewportHeight?: number; deviceScaleFactor?: number },
+  cfg: {
+    viewportWidth?: number
+    viewportHeight?: number
+    deviceScaleFactor?: number
+    defaultSpace?: string | number
+  },
   tab: string,
-): string => `try {\n${ensureRealTab(tab, cfg)}} catch {}\n`
+  space?: string | number,
+): string => `try {\n${useSpace(space ?? cfg.defaultSpace ?? '')}${ensureRealTab(tab, cfg)}} catch {}\n`
+
+/**
+ * ego_tabs script builder (list / switch / open / close).
+ *
+ * Split out of the tool registration so the generated heredoc is unit-testable:
+ * 0.9.7 interpolated `useSpace(...)` (which declares `const task`) three times
+ * per action — once before the guard, once inside its `if` branch, once at its
+ * tail — and `new AsyncFunction(code)` rejects the repeated block-scoped
+ * `const`, so all four actions died with `SyntaxError: Identifier 'task' has
+ * already been declared` before anything reached the browser.
+ *
+ * Contract: the space pin is declared EXACTLY once, ahead of the capability
+ * guard, and the branches never re-declare it.
+ *
+ * #87: the official ego-lite runtime does not implement every helper the
+ * bundled runtime provides. A missing capability reports
+ * `runtime capability missing: …` instead of a raw ReferenceError.
+ */
+export const tabsScript = (opts: {
+  action: string
+  targetId?: string
+  url?: string
+  space: string | number
+}): string => {
+  const space = useSpace(opts.space)
+  const action = opts.action
+  const targetId = opts.targetId ?? ''
+  const url = opts.url ?? ''
+  const fail = (message: string): string =>
+    `console.log('${SENTINEL}' + JSON.stringify({ ok: false, error: ${j(message)} }))\n`
+  const done = (extra: string): string =>
+    `const __tabs = await browser.listTabs()\n` +
+    `console.log('${SENTINEL}' + JSON.stringify({ ok: true${extra}, tabs: __tabs }))\n`
+  const noBrowser = (cap: string): string =>
+    `typeof browser === 'undefined' || typeof browser.${cap} !== 'function'`
+  // The body is emitted after the guard's `else {`, and close brace at the end.
+  const guard = (expr: string, missing: string, body: string): string =>
+    `${space}if (${expr}) {\n${fail(`runtime capability missing: ${missing}; use the bundled runtime or extend your bridge with it`)}} else {\n${body}}\n`
+  if (action === 'switch') {
+    if (!targetId) return `${space}${fail('targetId is required for action=switch')}`
+    return guard(
+      `${noBrowser('switchTab')} || ${noBrowser('listTabs')}`,
+      'browser.switchTab / browser.listTabs',
+      `await browser.switchTab(${j(targetId)})\n${done(`, switched: ${j(targetId)}`)}`,
+    )
+  }
+  if (action === 'open') {
+    return guard(
+      `${noBrowser('listTabs')} || typeof ego === 'undefined' || typeof ego.createTab !== 'function'`,
+      'ego.createTab / browser.listTabs',
+      `const __created = await ego.createTab(${j(url || 'about:blank')})\n${done(`, created: __created && __created.targetId || null`)}`,
+    )
+  }
+  if (action === 'close') {
+    if (!targetId) return `${space}${fail('targetId is required for action=close')}`
+    return guard(
+      `${noBrowser('closeTab')} || ${noBrowser('listTabs')}`,
+      'browser.closeTab / browser.listTabs',
+      `await browser.closeTab(${j(targetId)})\n${done(`, closed: ${j(targetId)}`)}`,
+    )
+  }
+  if (action !== 'list') return `${space}${fail(`unknown action: ${action}`)}`
+  return guard(noBrowser('listTabs'), 'browser.listTabs', done(''))
+}
 
 /**
  * selectOption with value → label → index fallback.
@@ -1937,6 +2023,7 @@ function registerLoginImport(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
             matched: { type: 'integer' },
             written: { type: 'integer' },
             domains: { type: 'json' },
+            warning: { type: 'string' },
             closedSource: { type: 'boolean' },
             disabled: { type: 'boolean' },
             error: { type: 'string' },
@@ -1948,7 +2035,7 @@ function registerLoginImport(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
       execute: async (args: Record<string, unknown>) =>
         withEgoLock(() => observeEgoTool(cfg, 'ego_login_import', args, async () => {
           try {
-            const domains = Array.isArray(args.domains) ? (args.domains as unknown[]).map(String) : undefined
+            const domains = asStringArray(args.domains)
             const source = typeof args.source === 'string' && args.source !== '' ? args.source : 'auto'
             if (!['chrome', 'edge', 'brave', 'auto', 'extension'].includes(source)) {
               return { ok: false, error: `invalid source "${source}" — expected chrome|edge|brave|auto|extension` }
@@ -2016,11 +2103,6 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
       opts.afterExecute?.(args, result)
     },
   })
-  const spaceParam = {
-    type: 'string',
-    description:
-      'Task-space name or numeric id. Omit to use this session’s own space (dsh-agent-<session>) when session-scoped spaces are on (default), otherwise the most recently opened or explicitly selected space.',
-  }
   reg(
     t({
       name: 'ego_space_open',
@@ -2296,7 +2378,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
         space: spaceParam,
       },
       buildScript: (args) => {
-        const params = args.params
+        const params = parseJsonArg(args.params)
         const call =
           params !== undefined && params !== null
             ? `await cdp(${j(str(args.method, ''))}, ${j(params)})`
@@ -2330,18 +2412,26 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
           description:
             'Surface the PNG as a deliverable card in the conversation (default true). Set false to keep it a bare path.',
         },
+        hideCursor: {
+          type: 'boolean',
+          description:
+            'Hide the agent cursor overlay while capturing (default true), then restore it. Set false to include the cursor in the PNG.',
+        },
         space: spaceParam,
       },
       buildScript: (args) => {
         const sel = str(args.selector, '')
         const pth = str(args.path, '')
+        const hideCursor = args.hideCursor !== false
         const shot =
           sel !== ''
             ? `await page.locator(${j(sel)}).screenshot(${pth ? `{ path: ${j(pth)} }` : ''})`
             : `await page.screenshot(${pth ? `{ path: ${j(pth)} }` : ''})`
         return (
           `${useSpace(str(args.space, cfg.defaultSpace))}${ensureRealTab()}` +
-          `const path = ${shot}\n` +
+          `${hideCursor ? `try { if (ego && ego.hideCursor) await ego.hideCursor() } catch {}\nawait new Promise(r => setTimeout(r, 60))\n` : ''}` +
+          `let path\n` +
+          `try { path = ${shot} } finally { ${hideCursor ? `try { if (ego && ego.showCursor) await ego.showCursor() } catch {}` : ''} }\n` +
           `console.log('${SENTINEL}' + JSON.stringify({ ok: true, path }))\n`
         )
       },
@@ -2389,49 +2479,13 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
         },
         space: spaceParam,
       },
-      buildScript: (args) => {
-        const action = str(args.action, 'list')
-        const targetId = str(args.targetId, '')
-        const url = str(args.url, '')
-        const space = useSpace(str(args.space, cfg.defaultSpace))
-        const done = (extra: string): string =>
-          `const __tabs = await browser.listTabs()\n` +
-          `console.log('${SENTINEL}' + JSON.stringify({ ok: true${extra}, tabs: __tabs }))\n`
-        // #87: the official ego-lite runtime does not implement every helper
-        // the bundled runtime provides. Fail with an actionable message instead
-        // of a raw ReferenceError/TypeError inside the heredoc.
-        const fail = (message: string): string =>
-          `console.log('${SENTINEL}' + JSON.stringify({ ok: false, error: ${j(message)} }))\n`
-        const guard = (expr: string, missing: string, body: string): string =>
-          `${space}if (${expr}) {\n${fail(`runtime capability missing: ${missing}; use the bundled runtime or extend your bridge with it`)}${space}} else {\n${body}${space}}\n`
-        const noBrowser = (cap: string): string =>
-          `typeof browser === 'undefined' || typeof browser.${cap} !== 'function'`
-        if (action === 'switch') {
-          if (!targetId) return `${space}${fail('targetId is required for action=switch')}`
-          return guard(
-            `${noBrowser('switchTab')} || ${noBrowser('listTabs')}`,
-            'browser.switchTab / browser.listTabs',
-            `${space}await browser.switchTab(${j(targetId)})\n${done(`, switched: ${j(targetId)}`)}`,
-          )
-        }
-        if (action === 'open') {
-          return guard(
-            `${noBrowser('listTabs')} || typeof ego === 'undefined' || typeof ego.createTab !== 'function'`,
-            'ego.createTab / browser.listTabs',
-            `${space}const __created = await ego.createTab(${j(url || 'about:blank')})\n${done(`, created: __created && __created.targetId || null`)}`,
-          )
-        }
-        if (action === 'close') {
-          if (!targetId) return `${space}${fail('targetId is required for action=close')}`
-          return guard(
-            `${noBrowser('closeTab')} || ${noBrowser('listTabs')}`,
-            'browser.closeTab / browser.listTabs',
-            `${space}await browser.closeTab(${j(targetId)})\n${done(`, closed: ${j(targetId)}`)}`,
-          )
-        }
-        if (action !== 'list') return `${space}${fail(`unknown action: ${action}`)}`
-        return guard(noBrowser('listTabs'), 'browser.listTabs', `${space}${done('')}`)
-      },
+      buildScript: (args) =>
+        tabsScript({
+          action: str(args.action, 'list'),
+          targetId: str(args.targetId, ''),
+          url: str(args.url, ''),
+          space: str(args.space, cfg.defaultSpace),
+        }),
       // Tab switches must move the per-space cursor too, otherwise the next
       // page tool would re-pin the tab this call just left.
       afterExecute: (args, value) => {
@@ -2737,7 +2791,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
       },
       buildScript: (args) =>
         `${useSpace(str(args.space, cfg.defaultSpace))}${ensureRealTab()}` +
-        selectOptionScript(str(args.selector, ''), args.value ?? ''),
+        selectOptionScript(str(args.selector, ''), parseJsonArg(args.value) ?? ''),
     }),
   )
   reg(
@@ -2763,8 +2817,9 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
         space: spaceParam,
       },
       buildScript: (args) => {
-        const pts = Array.isArray(args.points)
-          ? (args.points as unknown[]).map(Number).filter((n) => Number.isFinite(n))
+        const rawPoints = parseJsonArg(args.points)
+        const pts = Array.isArray(rawPoints)
+          ? (rawPoints as unknown[]).map(Number).filter((n) => Number.isFinite(n))
           : []
         const hasEl =
           str(args.from, '') !== '' && str(args.to, '') !== ''
@@ -2980,9 +3035,10 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
         space: spaceParam,
       },
       buildScript: (args) => {
+        const headers = parseJsonArg(args.headers)
         const opts: Record<string, unknown> = {
           method: str(args.method, 'GET'),
-          headers: args.headers && typeof args.headers === 'object' ? args.headers : {},
+          headers: headers && typeof headers === 'object' ? headers : {},
           timeout: num(args.timeout, 20000),
         }
         if (str(args.body, '') !== '') opts.body = str(args.body, '')
@@ -3017,6 +3073,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
               "Full JS script body for the heredoc; ego-browser helpers are preloaded. End with console.log('@@DSH_RESULT@@' + JSON.stringify({...})) — the literal @@DSH_RESULT@@ sentinel is required. (A trailing plain JSON line is accepted as a fallback, with result.fallback=true.)",
           },
           tab: tabParam,
+          space: spaceParam,
         },
         output: {
           schema: {
@@ -3038,12 +3095,12 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
           try {
             markEgoToolCall(sessionId)
             const result = await runWithStaleSpaceRetry(ctx, cfg, exec, () =>
-              rawScriptPrelude(cfg, str(args.tab, '')) + str(args.script, ''),
+              rawScriptPrelude(cfg, str(args.tab, ''), str(args.space, cfg.defaultSpace)) + str(args.script, ''),
             )
             if (!result.ok) throw new Error(result.error)
             recordPinnedTarget(
               cfg.targetTracker,
-              scopedTargetKey(sessionId, cfg.defaultSpace),
+              scopedTargetKey(sessionId, str(args.space, cfg.defaultSpace)),
               result.stdout,
             )
             const stdout = stripTargetMarkers(result.stdout)
@@ -3350,6 +3407,7 @@ function registerHelpAndDoctor(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (too
           },
           timeoutMs: { type: 'integer', description: 'Per-run timeout in ms (default plugin grace).' },
           tab: tabParam,
+          space: spaceParam,
         },
         output: {
           schema: {
@@ -3381,7 +3439,7 @@ function registerHelpAndDoctor(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (too
                 : undefined
             const start = Date.now()
             const result = await runWithStaleSpaceRetry(ctx, cfg, exec, () =>
-              rawScriptPrelude(cfg, str(args.tab, '')) + str(args.script, ''), timeoutMs)
+              rawScriptPrelude(cfg, str(args.tab, ''), str(args.space, cfg.defaultSpace)) + str(args.script, ''), timeoutMs)
             const durationMs = Date.now() - start
             if (!result.ok)
               return {
@@ -3394,7 +3452,7 @@ function registerHelpAndDoctor(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (too
               }
             recordPinnedTarget(
               cfg.targetTracker,
-              scopedTargetKey(sessionId, cfg.defaultSpace),
+              scopedTargetKey(sessionId, str(args.space, cfg.defaultSpace)),
               result.stdout,
             )
             const stdout = stripTargetMarkers(result.stdout)

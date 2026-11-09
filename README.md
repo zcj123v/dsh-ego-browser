@@ -14,11 +14,11 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="license MIT"></a>
 </p>
 
-> **上游仓库**：`github.com/Fisfzy/dsh-ego-browser`｜上游版本 **v0.9.7**｜版本历史见 [CHANGELOG.md](CHANGELOG.md)｜详情页：[dshfind](https://dshfind.com/zh/plugins/Fisfzy/ego-browser)
+> **上游仓库**：`github.com/Fisfzy/dsh-ego-browser`｜上游版本 **v0.9.11**｜版本历史见 [CHANGELOG.md](CHANGELOG.md)｜详情页：[dshfind](https://dshfind.com/zh/plugins/Fisfzy/ego-browser)
 >
-> **本仓库是 fork**（`github.com/zcj123v/dsh-ego-browser`）：版本号遵循 `<上游版本>-fix<N>`，当前 **v0.9.7-fix1** = 上游 **v0.9.7** + 1 个最小修复。**上游已实现的功能一律以上游为准**，fork 不保留重复实现：
+> **本仓库是 fork**（`github.com/zcj123v/dsh-ego-browser`）：版本号遵循 `<上游版本>-fix<N>`，当前 **v0.9.11-fix1** = 上游 **v0.9.11** + 1 个最小修复。**上游已实现的功能一律以上游为准**，fork 不保留重复实现：
 >
-> | fork 自有项 | 上游 v0.9.7 现状 | 本次处置 |
+> | fork 自有项 | 上游 v0.9.11 现状 | 本次处置 |
 > |---|---|---|
 > | 观察窗面板自由缩放（浮动面板拖拽手柄、`panel-size.ts`、localStorage 记忆、双击复位） | **上游已覆盖且更完整**：v0.9.1 侧栏「尺寸同步」开关 + 右侧 / 底部 / 右下角手柄 + 16:9 / 4:3 / 21:9 / 1:1 / 9:16 比例预设；v0.9.3 已删除浮动 FAB / 浮窗 | **移除** fork 实现与 `panel-size` 模块，不恢复旧浮动 UI |
 > | 幽灵拖拽守卫（旧浮动面板手柄 `pointerup` 丢失后裸 hover 继续 resize） | 旧浮动手柄已随 v0.9.3 删除；上游 `beginResize.onMove` 仍不校验 `ev.buttons` | **保留最小防御**（7 行）：`onMove` 在计算/发送增量前发现 `ev.buttons === 0` 即调用同一个 `onUp` 收尾并返回；**该守卫属代码层防御，不再是用户入口的验收项** |
@@ -26,6 +26,14 @@
 > **观察入口现状（2026-10-27 用户确认）**：使用 **DSH 右侧边栏的「Agent 浏览器」抽屉**查看与接管 agent 浏览器；不再有浮动面板，也不再需要鼠标拖拽操作。日常验收 = 抽屉能打开、能看到实时画面并能点选/输入；`/api/ego/window-size` 与比例预设仍可用于设定真实窗口尺寸，但不是必测项。
 >
 > 另保留两处**跨平台测试一致性修复**（非功能差异；上游无 CI，故在 macOS 上才暴露）：`selectEncoder` 使用注入的 `platform` 而非 `process.platform`、`login-import` 用例改用 `node:path` 原生路径断言。本 fork 的发布物用 **`npm pack`**（**不要用 `pnpm pack`**：pnpm 12.4.2 会把 `bin/ego-chrome-wrapper.sh` 等三个可执行文件归一成 `0644`，而插件把该 wrapper 作为 `EGO_LINUX_CHROME` 直接 spawn，执行位是载荷的一部分；npm 12.0.2 的 pack 保留 `0755`）打成 `file:` tarball 装机，下文关于 npm 包 / GitHub Release 的描述指向上游发布渠道。
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Fisfzy/dsh-ego-browser/master/docs/assets/panel-live-view.png"
+       alt="Agent 浏览器侧栏：实时画面、标签页、尺寸同步与登录态入口"
+       width="760">
+  <br>
+  <sub>右侧边栏实时显示 agent 正在操作的页面；可直接点击 / 滚动 / 输入，或点「弹出窗口」接管。</sub>
+</p>
 
 ### 版本兼容矩阵
 
@@ -36,7 +44,7 @@
 | **dsh-TUI**（可选） | — | 提供 `tuiSettingsSections` / `tuiStatus` / `tuiToast` / `tuiPanels` 的版本 | 按服务能力启用设置页、底栏状态、通知、纯文字侧栏面板；缺席时静默跳过，无额外 I/O |
 | **Node.js** | `22` | — | harness 环境自带 |
 
-**DSH 全版本适配说明**：v0.9.7 已在 DSH `0.1.2-rc.1` 至 `0.1.7`（含 0.2.0-rc.x / 0.2.1-rc.2 桌面端的 0.1.7 settings 路径 + 原生右侧边栏）上验证；核心 API（`defineTool`、`ctx.tools.register`、`ctx.subprocess.spawn`、`ctx.webServer.register`、`ctx.inject`、`ModuleLoader` CJS factory、`cordis.patch.yml`）在 v0.1.0-rc.7 → v0.2.1 无破坏性变更。0.1.2-alpha.x 系列按声明可装但未实测。
+**DSH 全版本适配说明**：v0.9.11 已在 DSH `0.1.2-rc.1` 至 `0.1.7`（含 0.2.0-rc.x / 0.2.1-rc.2 桌面端的 0.1.7 settings 路径 + 原生右侧边栏）上验证；核心 API（`defineTool`、`ctx.tools.register`、`ctx.subprocess.spawn`、`ctx.webServer.register`、`ctx.inject`、`ModuleLoader` CJS factory、`cordis.patch.yml`）在 v0.1.0-rc.7 → v0.2.1 无破坏性变更。0.1.2-alpha.x 系列按声明可装但未实测。
 
 **dsh-better-sidebar 适配说明**：ego-browser 通过 `ctx.betterSidebar` 服务（try-catch 防御性获取）注册侧边栏 Tab 并监听外部链接。关键 API 引入版本：
 
@@ -75,7 +83,7 @@ cookie 值不出现在任何日志与输出中；导入是单次快照。配合�
 
 ```sh
 # 安装（任选一种；桌面端也可以走 插件 → 添加插件）
-dsh plugin --profile desktop add dsh-ego-browser@0.9.7
+dsh plugin --profile desktop add dsh-ego-browser@0.9.11
 ```
 
 1. 在 DSH 会话里说一句让 agent 用浏览器的话，例如：
@@ -140,6 +148,10 @@ dsh plugin --profile desktop add dsh-ego-browser@0.9.7
 
 ## ✨ 近期亮点
 
+- **v0.9.11**：**cast worker 无限重启修复**（#97）——自定义 `EGO_LINUX_STATE_DIR` 时 worker 与插件对 `ego-cast.json` 路径解析不一致，导致每 8 秒重复 spawn；现在统一为 `<ENV>/ego-cast.json`，并加 in-flight 保护与指数退避。**macOS Cookie 落盘诊断**（#93 后续）——新增 `EGO_LINUX_USE_MOCK_KEYCHAIN=1` / `chromeArgs: "--use-mock-keychain"` 对照开关，默认关闭，仅诊断用。
+- **v0.9.10**：**标签页选择修复**（#92）——不再把 `chrome://newtab` 当真实页；`ego_script`/`ego_cli` 支持 `space` 并同步 targetId pin。**Windows 焦点修复**（#96）——已 active 的标签不再重复 `switchTab`，最小化窗口不会被每次调用弹出。**截图更干净**（#96）——`ego_screenshot({ hideCursor })` 默认隐藏 agent 光标，浏览器窗口仍可见。**面板增强**（#94）——新增刷新、手动网址和尺寸预设右侧的「最大化」按钮。
+- **v0.9.9**：**修复扩展登录态导入恒 0 条**（#90）——DSH 以 JSON 字符串传 `type:"json"` 参数，旧 `Array.isArray` 静默失效；现在 `domains`/`ego_select.value`/`ego_drag.points`/CDP/HTTP 参数统一归一化，空 domains 按文档读取全部 cookie，0 条结果会明确 warning。**修复僵尸 X display**（#91）——读 `.X<n>-lock` 判 pid 存活，死 Xvfb 不再触发 20s 冷启动超时，display 号也不再漂移。
+- **v0.9.8**：**修复 0.9.7 的 `ego_tabs` 全量回归**（#88）——`guard()` 重复插入 `const task` 声明导致 `list/switch/open/close` 在编译期报 `SyntaxError`；现在 space 只声明一次，并把脚本生成抽成可单测的 `tabsScript()`，新增 13 项编译级测试。其它工具不受影响。
 - **v0.9.7**：**运行时选型说明**——内置 `runtime/ego-linux`（默认）与官方 ego lite 的定位、能力差异和桥接方式写清（#87）；**`egoBin` 设置页字段**（Node 脚本，不是 `.exe`）+ 启动前校验，填 exe 直接给出可执行错误；**`ego_doctor`** 显示 egoBin 类型/警告；**`ego_tabs` 能力降级**（运行时缺 `createTab`/`closeTab`/`listTabs` 时返回明确错误，不再抛脚本异常）；Windows 内置运行时排查与 `cpu-features` 噪音说明。
 - **v0.9.6**：**`ego_wait_for_response` 回放已完成的响应**（`includeBuffered` 默认 true，load 后再等文档响应不再空等超时；缓存命中会解释并建议 cache-busting）；**会话级 task space**（`sessionScopedSpaces` 默认开，每个 DSH session 独立 context/window/tab/cursor，不再互相抢标签；可关闭保持旧行为）；**截图/下载卡片**（`ego_screenshot`/`ego_download` 在 Web GUI 显示可点击卡片，`deliver:false` 可关）；新增 **`ego_wait_for_human`**（CAPTCHA/登录/2FA 阻塞等待，超时返回提示而非报错）；合并 PR #84/#85/#86。
 - **v0.9.5**：**侧栏滚轮/触控板滚动恢复**（#81：wheel 改绑常驻 stage）；**双缓冲细节硬化**（#82：冷 seed、失败帧不换层、切目标 generation guard）；**合并 PR #83**（社区 @mecamangeg）——多标签跨调用固定 agent 当前 tab（per-space cursor + `@@EGO_TARGET@@`）、`ego_script`/`ego_cli` 支持 `tab`、`viewportWidth/Height/deviceScaleFactor` 覆盖、`ego_select` 按 value → label → index 回退，新增 25 个测试。
@@ -198,6 +210,32 @@ dsh plugin --profile desktop add dsh-ego-browser@0.9.7
 
 桥接注意：**只能给已有 `ego` 对象补方法，不能整体替换**（否则 `listTaskSpaces` 等会丢失）；官方 CLI 的 `console.log` 可能走 stderr，桥需把带 `@@DSH_RESULT@@` 哨兵的行镜像到 stdout。工具在运行时缺少 API 时会返回明确的 `runtime capability missing` 错误，而不是脚本异常。
 
+### macOS：内置运行时与官方 ego lite
+
+内置运行时现在也会在 PATH 之外检查 macOS 的 `.app` 安装位置：`/Applications` 与 `~/Applications` 下的 Google Chrome、Chromium、Microsoft Edge、Brave Browser、Tungsten Edge。PATH 中的二进制仍优先；如果使用非标准 bundle，显式设置 `EGO_LINUX_CHROME` 或 `egoBin`。
+
+接官方 ego lite 时，`.app` 内的 `ego-browser` 不能被 `node` 直接执行，仍需一个 `.mjs` 桥（CLI 候选可用 `$HOME/.local/bin/ego-browser`、`/opt/homebrew/bin/ego-browser`、`/Applications/ego lite.app/Contents/MacOS/ego lite`）。macOS 桥要额外处理：
+
+- 官方只有 `taskSpace(name).page(label)` / `.newPage()`，没有全局 `page`；桥需要注入 Proxy 门面
+- `console.log` 可能写 stderr，桥需把含 `@@DSH_RESULT@@` 的行镜像到 stdout
+- `task.newPage()` 不接受参数；`task.page(label)` 只能引用已有页，复用前先探测 label
+- 官方不支持 `--serve`，桥可把 `--serve` 当作一次性调用处理
+
+完整桥接思路见 [#95](https://github.com/Fisfzy/dsh-ego-browser/issues/95)。macOS 真机复测仍需社区用户协助。
+
+### macOS Cookie 落盘排查
+
+macOS 27 + Chrome 156 上出现过 `ego_auth_flush` 返回非零 `{total, flushed}`、但 `Default/Cookies` 仍为 0 行的情况（#93）。这属于 Chrome/Keychain 持久化层，不是任务空间配置。可先做一次对照实验：
+
+```yaml
+# cordis.patch.yml
+- id: ego-browser
+  config:
+    chromeArgs: "--use-mock-keychain"
+```
+
+然后重启 agent 浏览器，设置探针 cookie、调用 `ego_auth_flush`，再检查 `Default/Cookies` 的行数/mtime 与重启后的登录态。`--use-mock-keychain` 会降低静态加密强度，只建议用于诊断；确认有效后再决定是否设为 macOS 默认。运行时的 `EGO_LINUX_USE_MOCK_KEYCHAIN=1` 也可达到同样效果。
+
 ### Windows 内置运行时排查
 
 内置运行时在 Windows 是社区移植、实验性支持。若出现：
@@ -217,7 +255,7 @@ Chrome came up on port 6668 but exposed no WebSocket URL within 20000ms
 **方式 B：命令行（npm，推荐）**：
 
 ```sh
-dsh plugin --profile <profile> add dsh-ego-browser@0.9.7
+dsh plugin --profile <profile> add dsh-ego-browser@0.9.11
 dsh plugin --profile <profile> list                 # 应看到 dsh-ego-browser
 # 升级
 dsh plugin --profile <profile> add dsh-ego-browser@latest
@@ -227,7 +265,7 @@ dsh plugin --profile <profile> add dsh-ego-browser@latest
 
 ```sh
 dsh plugin --profile <profile> add https://github.com/Fisfzy/dsh-ego-browser.git
-dsh plugin --profile <profile> add ./dsh-ego-browser-0.9.7.tgz
+dsh plugin --profile <profile> add ./dsh-ego-browser-0.9.11.tgz
 ```
 
 > **从旧版本升级（DSH Desktop 2.0.5+）**：本插件包名是 **`dsh-ego-browser`**（非 `@dsh-external/ego-browser`）。DSH Desktop 2.0.5 起增加了「profile 依赖名 == 包实际 name」的一致性校验，若 profile 仍用旧名 `@dsh-external/ego-browser` 引用，启动会挂进恢复模式（`profile package identity is invalid for @dsh-external/ego-browser`）。升级到 2.0.5 后请把 profile 的 `package.json` 依赖键 **和** `dsh.profile.bundles` 条目**两处**都改为 `dsh-ego-browser`：
@@ -256,7 +294,7 @@ dsh plugin --profile <profile> add ./dsh-ego-browser-0.9.7.tgz
 
 ```sh
 pkg install chromium            # Termux x11 仓库；约 159 MB deb / 644 MB 安装后
-dsh plugin --profile <profile> add dsh-ego-browser@0.9.7
+dsh plugin --profile <profile> add dsh-ego-browser@0.9.11
 ```
 
 - `chromium-browser` 已在 `COMMON_CHROME_BINS` 中，`ego_doctor` 会自动探测 `/data/data/com.termux/files/usr/bin/chromium-browser`，**无需**设置 `chromePath`
