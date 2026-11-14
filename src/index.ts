@@ -35,7 +35,8 @@
  * 加工具：在 registerActionTools 里 reg(t({...}))，并同步 EGO_HELP_INDEX，跑 npm run build。
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { existsSync, readdirSync } from 'node:fs'
+import { chmodSync, existsSync, readdirSync, statSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { dirname } from 'node:path'
@@ -48,7 +49,10 @@ import { installBrowserPanel } from './tui/panel.ts'
 import { makeEnsureWorker, proxyFrom, proxyPost, readBrowserState, readTaskSpaceGroups } from './worker-client.ts'
 import { safeLocatorSummary, toolCallTitle } from './tui/presentation.ts'
 import { initCastServer, markEgoToolCall, getLastEgoActivity } from './cast-server.ts'
-import { EGO_HELP_INDEX } from './help.ts'
+import { EGO_HELP_DOCS, isEgoHelpVisible, renderEgoHelpList } from './help.ts'
+import { failureValue } from './errors.ts'
+import { noteEgoToolUse, registerEgoRulesSection } from './rules.ts'
+import { SnapshotCache } from './snapshot-diff.ts'
 import { HUMAN_CHECK_PROBE } from './captcha.ts'
 import { Config as ConfigSchema, resolveConfig, EGO_CLI_BLOCKED, CHROME_BLOCKED, filterArgs, validateEgoBinPath } from './config.ts'
 import { installEgoBrowserSettings } from './settings.ts'
@@ -56,7 +60,7 @@ import { registerEgoBrowserGateway } from './gateway.ts'
 import { ResidentProcess, ResidentNotRunningError, type ResidentFrame } from './resident.ts'
 import { getSharedFfmpegInstallationManager } from './ffmpeg-installation.ts'
 import { SENTINEL, j, str, num, bool, readAll, SAFE_FN, parseJsonArg, asStringArray } from './util.ts'
-import type { EgoContext, RawConfig, ResolvedConfig, SubprocessService, ToolExec, WebServerLike } from './types.ts'
+import type { AttachmentStoreLike, EgoContext, ImageAttachmentRefLike, RawConfig, ResolvedConfig, SubprocessService, ToolExec, WebServerLike } from './types.ts'
 
 export const name = 'ego-browser'
 // Platform-aware host services: the web shell exposes `webServer`, other Web
@@ -90,6 +94,34 @@ const DEFAULT_SPACE = 'dsh-agent'
 const DEFAULT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 const DEFAULT_GRACE_MS = 15_000
 const TOOL_TIMEOUT_MS = 120_000
+/** Three-line onboarding shown by ego_status; the full text lives in ego_help. */
+const STATUS_RULES_SUMMARY = [
+  '先观察再动作：ego_snapshot（ref 只对本次快照有效）/ ego_tabs list。',
+  '每次只做一个会改变页面的动作，之后用 ego_page_info / ego_read_element 确认效果。',
+  '超时或找不到目标时重新快照，不要原样重试；失败按返回的 retry / hint 处理。',
+].join('\n')
+/**
+ * Last full snapshot text per session/space/scope, used to serve
+ * `ego_snapshot({ diff: true })`. Bounded LRU; module-scoped so it survives
+ * tool calls but not a plugin reload (that is the right lifetime: a reload
+ * corresponds to a fresh runtime anyway).
+ */
+const snapshotCache = new SnapshotCache(32)
+/** Whether the host accepted the native rules prompt section. */
+let rulesSectionRegistered = false
+/**
+ * Host attachment store, captured through a service inject. Direct
+ * `ctx.attachments` access is guarded by Cordis ("without inject") and throws;
+ * an optional inject callback is the supported way to observe the service when
+ * the host provides one.
+ */
+let attachmentsStore: AttachmentStoreLike | undefined
+/**
+ * Appended to interaction results so the "cheapest observation" rule arrives
+ * exactly when a repeated action would otherwise be tempting.
+ */
+const ACTION_SUCCESS_HINT =
+  '动作已执行。确认效果优先用 ego_page_info / ego_read_element；需要新定位再 ego_snapshot；若预期变化未出现，不要重复同一动作。'
 
 export interface ActiveSpaceTracker {
   current(): string | number
@@ -301,6 +333,25 @@ function withEgoLock<T>(fn: () => Promise<T> | T): Promise<T> {
 const BUNDLED_WRAPPER = fileURLToPath(
   new URL('../bin/ego-chrome-wrapper.sh', import.meta.url),
 )
+/**
+ * Self-heal the bundled wrapper's executable bit.
+ *
+ * npm/tar extraction (and some proot/Android filesystems) can drop mode 755 to
+ * 600; spawning it then fails with EACCES before Chrome is ever reached
+ * (issue #98). Try to restore it eagerly and report through ego_doctor.
+ *
+ * @returns true when the wrapper exists and is executable after the attempt.
+ */
+export function ensureWrapperExecutable(path: string = BUNDLED_WRAPPER): boolean {
+  try {
+    const mode = statSync(path).mode
+    if ((mode & 0o111) !== 0) return true
+    chmodSync(path, 0o755)
+    return (statSync(path).mode & 0o111) !== 0
+  } catch {
+    return false
+  }
+}
 const IS_WIN = process.platform === 'win32'
 const IS_DARWIN = process.platform === 'darwin'
 const AUTO_ADAPT_OFF = /^(0|false|no)$/i.test(
@@ -502,7 +553,14 @@ export function resolveEgoEnv(cfg: Partial<ResolvedConfig>, { platform = process
   // wrapper execs the real binary with --no-sandbox (EGO_LINUX_CHROME takes a
   // bare path, so a wrapper is required). Never override a user-set value.
   if (env.EGO_LINUX_CHROME === undefined && isPosixRoot(platform) && chrome) {
+    ensureWrapperExecutable()
     env.EGO_LINUX_CHROME = BUNDLED_WRAPPER
+    // Keep the wrapper and ego_doctor on the same resolved binary (issue #98:
+    // the CLI found /usr/local/bin/chromium but the wrapper only scanned a
+    // fixed list).
+    if (env.EGO_LINUX_CHROME_BIN === undefined && chrome !== BUNDLED_WRAPPER) {
+      env.EGO_LINUX_CHROME_BIN = chrome
+    }
   }
   // Windows: no --no-sandbox needed (Windows Chrome has no sandbox gate), and
   // the bundled wrapper is a POSIX shell script that cannot run here. Pass the
@@ -529,6 +587,14 @@ export function resolveEgoEnv(cfg: Partial<ResolvedConfig>, { platform = process
   const configChromeArgs = cfg?.chromeArgs
   if (env.EGO_LINUX_EXTRA_ARGS === undefined && typeof configChromeArgs === 'string' && configChromeArgs.trim() !== '') {
     env.EGO_LINUX_EXTRA_ARGS = configChromeArgs
+  }
+  // #93: macOS 27 + Chrome 156 silently stop flushing the cookie jar to disk when
+  // the login Keychain is used. `--use-mock-keychain` (added by the vendored
+  // runtime on darwin) restores persistence. Bridge the opt-in settings field to
+  // the runtime switch; a user-set env var still wins. Only injected on darwin
+  // because the flag is darwin-only — other platforms must stay untouched.
+  if (env.EGO_LINUX_USE_MOCK_KEYCHAIN === undefined && cfg?.useMockKeychain === true && platform === 'darwin') {
+    env.EGO_LINUX_USE_MOCK_KEYCHAIN = '1'
   }
   if (env.EGO_ISOLATE_SPACES === undefined && cfg?.isolateSpaces !== undefined) {
     env.EGO_ISOLATE_SPACES = cfg.isolateSpaces ? '1' : '0'
@@ -725,6 +791,8 @@ interface EgoRuntimeConfig {
   maxOutputBytes: number
   graceMs: number
   readonly chromePath: string
+  /** macOS only: pass --use-mock-keychain to Chrome so cookies flush to disk (#93). */
+  readonly useMockKeychain: boolean
   readonly captureBackend: ResolvedConfig['captureBackend']
   readonly streamProfile: ResolvedConfig['streamProfile']
   readonly cdpFps: number
@@ -753,6 +821,8 @@ interface EgoRuntimeConfig {
   readonly residentExecutor: boolean
   /** Minutes without an ego_* call before the resident process is stopped. 0 = keep until unmount. */
   readonly residentIdleMin: number
+  /** Render the compact browser rules section in the system prompt after first use. */
+  readonly rulesPrompt: boolean
 }
 
 interface ExecLike {
@@ -1307,7 +1377,15 @@ export const tabsScript = (opts: {
     `console.log('${SENTINEL}' + JSON.stringify({ ok: false, error: ${j(message)} }))\n`
   const done = (extra: string): string =>
     `const __tabs = await browser.listTabs()\n` +
-    `console.log('${SENTINEL}' + JSON.stringify({ ok: true${extra}, tabs: __tabs }))\n`
+    // Ownership matters: a user-owned space must not be closed or taken over by
+    // the agent. The facade may be missing on an older bridge, so keep it
+    // best-effort instead of failing the whole action.
+    `let __spaces = []\n` +
+    `try {\n` +
+    `  const __all = await taskSpaces.list()\n` +
+    `  __spaces = (__all || []).map(s => ({ id: s.id, name: s.name, ownership: s.ownership, recentTabTitles: s.recentTabTitles || [] }))\n` +
+    `} catch {}\n` +
+    `console.log('${SENTINEL}' + JSON.stringify({ ok: true${extra}, tabs: __tabs, spaces: __spaces }))\n`
   const noBrowser = (cap: string): string =>
     `typeof browser === 'undefined' || typeof browser.${cap} !== 'function'`
   // The body is emitted after the guard's `else {`, and close brace at the end.
@@ -1340,6 +1418,96 @@ export const tabsScript = (opts: {
   return guard(noBrowser('listTabs'), 'browser.listTabs', done(''))
 }
 
+/** Accepted tab-reuse policies for `ego_navigate`. */
+export const NAVIGATE_REUSE_MODES = ['origin', 'exact', 'none'] as const
+export type NavigateReuse = (typeof NAVIGATE_REUSE_MODES)[number]
+
+/** Default + validation for the `reuse` parameter (unknown values → origin). */
+export function normalizeNavigateReuse(value: unknown): NavigateReuse {
+  const v = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  return (NAVIGATE_REUSE_MODES as readonly string[]).includes(v) ? (v as NavigateReuse) : 'origin'
+}
+
+/**
+ * ego_navigate script builder.
+ *
+ * Split out so the generated heredoc is unit-testable (same reason as
+ * `tabsScript`). Three policies:
+ *
+ * - `origin` (default): an open tab on the same host is activated and
+ *   navigated IN PLACE. This is the ZCode `browsers.open(url)` behaviour and
+ *   stops a same-site navigation from hijacking an unrelated active tab.
+ * - `exact`: only an already-open exact URL is reused (switch, no reload).
+ * - `none`: always navigate the active tab (the pre-0.9.13 behaviour).
+ *
+ * Do NOT wire this to the runtime's `openOrReuseTab({ match: 'origin' })`: that
+ * helper switches to the same-origin tab but does NOT navigate it, so a
+ * same-site different path would silently stay on the old page.
+ */
+export const navigateScript = (opts: {
+  url: string
+  reuse?: string
+  wait?: boolean
+  timeout?: number
+  tab?: string
+  space: string | number
+}): string => {
+  const url = opts.url
+  if (url === '') {
+    return (
+      `${useSpace(opts.space)}` +
+      `console.log('${SENTINEL}' + JSON.stringify({ ok: false, code: 'INVALID_ARGS', ` +
+      `error: 'ego_navigate: url is required' }))\n`
+    )
+  }
+  const reuse = normalizeNavigateReuse(opts.reuse)
+  const wait = opts.wait !== false
+  const timeout =
+    typeof opts.timeout === 'number' && Number.isFinite(opts.timeout) && opts.timeout > 0
+      ? Math.round(opts.timeout)
+      : 20_000
+  const goto = `page.goto(${j(url)}, { wait: ${wait}, timeout: ${timeout} })`
+  if (reuse === 'none') {
+    return (
+      `${useSpace(opts.space)}${ensureRealTab(opts.tab ?? '')}` +
+      `const __url = ${j(url)}\n` +
+      `await ${goto}\n` +
+      `const pginfo = await page.info()\n` +
+      `console.log('${SENTINEL}' + JSON.stringify({ ok: true, reused: 'none', navigated: true, page: pginfo }))\n`
+    )
+  }
+  const originBranch =
+    reuse === 'origin'
+      ? `} else if (__reuse === 'origin') {\n` +
+        `  let __host = ''\n` +
+        `  try { __host = new URL(__url).host } catch { __host = '' }\n` +
+        `  const __same = __host === '' ? undefined : __tabs.find(t => {\n` +
+        `    try { return new URL(t.url).host === __host } catch { return false }\n` +
+        `  })\n` +
+        `  if (__same) {\n` +
+        `    if (__same.active !== true) await browser.switchTab(__same.targetId)\n` +
+        `    await ${goto}\n` +
+        `    __reused = 'origin'\n` +
+        `  }\n`
+      : ''
+  return (
+    `${useSpace(opts.space)}${ensureRealTab(opts.tab ?? '')}` +
+    `const __url = ${j(url)}\n` +
+    `const __reuse = ${j(reuse)}\n` +
+    `const __stripHash = (value) => String(value || '').split('#')[0]\n` +
+    `let __reused = 'none'\n` +
+    `const __exact = __tabs.find(t => __stripHash(t.url) === __stripHash(__url))\n` +
+    `if (__exact) {\n` +
+    `  if (__exact.active !== true) await browser.switchTab(__exact.targetId)\n` +
+    `  __reused = 'exact'\n` +
+    `${originBranch}` +
+    (reuse === 'origin' ? '}\n' : '}\n') +
+    `if (__reused === 'none') await ${goto}\n` +
+    `const pginfo = await page.info()\n` +
+    `console.log('${SENTINEL}' + JSON.stringify({ ok: true, reused: __reused, navigated: __reused !== 'exact', page: pginfo }))\n`
+  )
+}
+
 /**
  * selectOption with value → label → index fallback.
  *
@@ -1349,6 +1517,100 @@ export const tabsScript = (opts: {
  * Try the value first (cheap, the common case), then the label, then — for a
  * numeric argument — the index.
  */
+/**
+ * ego_click script builder.
+ *
+ * Split out so the generated heredoc is unit-testable (same pattern as
+ * tabsScript/navigateScript). Three input modes, all at the SAME point:
+ *
+ * - default: the pre-existing mouse click/dblclick path (byte-for-byte).
+ * - `touch:true`: CDP touchStart/touchEnd (H5 games and mobile-first pages that
+ *   ignore mouse events). No touchmove is ever emitted, so a tap cannot drag or
+ *   scroll the page.
+ * - `holdMs>0`: press, wait, release at the same point (mouse down/up or touch
+ *   start/end). Still no movement; dragging remains ego_drag's job.
+ *
+ * Touch with a selector uses the element center and is meant for main-document
+ * elements; for iframe content pass viewport x/y coordinates.
+ */
+export const clickScript = (opts: {
+  selector?: string
+  label?: string
+  x?: number
+  y?: number
+  double?: boolean
+  touch?: boolean
+  holdMs?: number
+  space: string | number
+}): string => {
+  const sel = opts.selector ?? ''
+  const x = opts.x
+  const y = opts.y
+  if (sel === '' && !(typeof x === 'number' && typeof y === 'number')) {
+    throw new Error(
+      'ego_click: provide either `selector` (CSS/xpath/loc/ref from ego_snapshot) or both `x` and `y` viewport coordinates',
+    )
+  }
+  const dbl = opts.double === true
+  const touch = opts.touch === true
+  const holdMs = opts.holdMs ?? 0
+  if (typeof holdMs !== 'number' || !Number.isFinite(holdMs) || holdMs < 0 || holdMs > 5000) {
+    throw new Error('ego_click: holdMs must be a number between 0 and 5000')
+  }
+  const taps = dbl ? 2 : 1
+  const point =
+    sel !== ''
+      ? `await page.elementCenter(${j(sel)})`
+      : `{ x: ${x}, y: ${y} }`
+  const betweenTaps = taps > 1 ? `  await new Promise(r => setTimeout(r, 120))\n` : ''
+  const pageInfo =
+    `const pginfo = await page.info()\n` +
+    `console.log('${SENTINEL}' + JSON.stringify({ ok: true, double: ${dbl}, touch: ${touch}, holdMs: ${holdMs}, page: pginfo }))\n`
+
+  if (touch) {
+    const hold = holdMs > 0 ? `  await new Promise(r => setTimeout(r, ${holdMs}))\n` : ''
+    return (
+      `${useSpace(opts.space)}${ensureRealTab()}` +
+      `const __p = ${point}\n` +
+      `for (let __i = 0; __i < ${taps}; __i++) {\n` +
+      `  await cdp('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: __p.x, y: __p.y }] })\n` +
+      hold +
+      `  await cdp('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })\n` +
+      betweenTaps +
+      `}\n` +
+      pageInfo
+    )
+  }
+
+  if (holdMs > 0) {
+    return (
+      `${useSpace(opts.space)}${ensureRealTab()}` +
+      `const __p = ${point}\n` +
+      `for (let __i = 0; __i < ${taps}; __i++) {\n` +
+      `  await page.mouse.move(__p.x, __p.y)\n` +
+      `  await page.mouse.down()\n` +
+      `  await new Promise(r => setTimeout(r, ${holdMs}))\n` +
+      `  await page.mouse.up()\n` +
+      betweenTaps +
+      `}\n` +
+      pageInfo
+    )
+  }
+
+  const labelOpt =
+    (opts.label ?? '') !== '' ? `{ label: ${j(opts.label ?? '')} }` : ''
+  const action =
+    sel !== ''
+      ? dbl
+        ? `await page.locator(${j(sel)}).dblclick(${labelOpt})`
+        : `await page.locator(${j(sel)}).click(${labelOpt})`
+      : dbl
+        ? `await page.mouse.dblclick(${x}, ${y})`
+        : `await page.mouse.click(${x}, ${y})`
+  return `${useSpace(opts.space)}${ensureRealTab()}${action}\n${pageInfo}`
+}
+
+
 export const selectOptionScript = (selector: string, value: unknown): string =>
   `const __sel = ${j(selector)}\n` +
   `const __v = ${j(value ?? '')}\n` +
@@ -1378,6 +1640,76 @@ function renderText(_args: unknown, value: unknown): unknown[] {
   }
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
 }
+/**
+ * Renderer for structured tool values: a failed domain result is shown as one
+ * short actionable block (code / actionSent / retry / hint) instead of a raw
+ * JSON dump, so the model sees the recovery path without parsing fields.
+ */
+function renderEgoToolText(args: unknown, value: unknown): unknown[] {
+  const v = value as Record<string, unknown> | null
+  if (v !== null && typeof v === 'object' && v.ok === false && typeof v.code === 'string') {
+    const error = typeof v.error === 'string' && v.error !== '' ? ` ${v.error}` : ''
+    return [
+      {
+        type: 'text',
+        text:
+          `error [${v.code}]${error}\n` +
+          `actionSent: ${String(v.actionSent)} | retry: ${String(v.retry)}\n` +
+          `hint: ${typeof v.hint === 'string' ? v.hint : ''}`,
+      },
+    ]
+  }
+  return renderText(args, value)
+}
+/**
+ * Model-visible renderer for `ego_screenshot`: an inline image block when the
+ * host saved the PNG as an attachment, otherwise the normal text/JSON render.
+ * Pure: it only reads the canonical value.
+ */
+export function renderScreenshot(args: Record<string, unknown>, value: unknown): unknown[] {
+  const v = value as
+    | { ok?: unknown; path?: unknown; attachment?: ImageAttachmentRefLike }
+    | null
+  if (v !== null && v.ok === true && v.attachment !== undefined) {
+    return [
+      { type: 'image', attachment: v.attachment },
+      { type: 'text', text: `screenshot saved: ${typeof v.path === 'string' ? v.path : ''}` },
+    ]
+  }
+  return renderEgoToolText(args, value)
+}
+
+/**
+ * Save a screenshot PNG through the host attachment service so the renderer can
+ * return an image block. Feature-detected: without an attachment service (TUI /
+ * headless / older host) the value keeps only the path, exactly as before.
+ */
+export async function attachScreenshot(
+  ctx: EgoContext,
+  args: Record<string, unknown>,
+  value: unknown,
+): Promise<unknown> {
+  const v = value as { ok?: unknown; path?: unknown } | null
+  if (v === null || v.ok !== true || typeof v.path !== 'string' || v.path === '') return value
+  if (args.inline === false) return value
+  const store = (() => {
+    if (attachmentsStore !== undefined) return attachmentsStore
+    try {
+      return ctx.get?.('attachments') as AttachmentStoreLike | undefined
+    } catch {
+      return undefined
+    }
+  })()
+  if (store === null || typeof store?.saveImage !== 'function') return value
+  try {
+    const data = await readFile(v.path)
+    const attachment = await store.saveImage({ data, mediaType: 'image/png' })
+    return { ...v, attachment }
+  } catch (error) {
+    // Inline is a convenience, never a reason for the screenshot to fail.
+    return { ...v, inlineError: error instanceof Error ? error.message : String(error) }
+  }
+}
 const commonOutputSchema = {
   type: 'object',
   additionalProperties: true,
@@ -1403,6 +1735,29 @@ interface EgoToolOptions {
   parameters: Record<string, unknown>
   buildScript: (args: Record<string, unknown>) => string
   afterExecute?: (args: Record<string, unknown>, value: unknown) => void
+  /**
+   * Post-process the canonical tool value before it is rendered. Used by
+   * `ego_snapshot` to turn a full tree into a diff and by `ego_screenshot` to
+   * save the PNG as a host attachment. May be async; the value it returns is
+   * what the renderer and the session log see.
+   */
+  transformValue?: (
+    args: Record<string, unknown>,
+    value: unknown,
+    context: { sessionId?: string; spaceKey: string },
+  ) => unknown | Promise<unknown>
+  /**
+   * Optional model-visible renderer. Must stay pure (no I/O): it reads only
+   * `args` and the already-computed canonical value. Defaults to
+   * `renderEgoToolText`.
+   */
+  render?: (args: Record<string, unknown>, value: unknown) => unknown[]
+  /**
+   * Optional one-line reminder appended to a successful value. Used by the
+   * interaction tools to carry the "observe before repeating" rule at the
+   * moment it matters instead of paying for it in every prompt.
+   */
+  successHint?: (args: Record<string, unknown>, value: unknown) => string | undefined
   /** Files this call produced, surfaced as session deliverables. */
   deliverFiles?: (args: Record<string, unknown>, value: unknown) => DeliverableFile[]
 }
@@ -1418,7 +1773,7 @@ function defineEgoTool(ctx: EgoContext, cfg: EgoRuntimeConfig, opts: EgoToolOpti
     parameters: opts.parameters,
     output: {
       schema: commonOutputSchema,
-      render: renderText,
+      render: opts.render ?? renderEgoToolText,
     },
     timeoutMs: TOOL_TIMEOUT_MS,
     execute: async (args: Record<string, unknown>, exec: ToolExec) =>
@@ -1454,14 +1809,27 @@ function defineEgoTool(ctx: EgoContext, cfg: EgoRuntimeConfig, opts: EgoToolOpti
             }
           }
           const result = await runWithStaleSpaceRetry(ctx, cfg, exec, buildScript)
-          if (!result.ok) throw new Error(result.error)
+          // Domain failure is a canonical value, not an exception: the renderer
+          // shows code/actionSent/retry/hint so the model can recover instead of
+          // blindly replaying a non-idempotent action.
+          if (!result.ok) return failureValue(opts.name, result.error ?? 'ego-browser call failed')
           recordPinnedTarget(cfg.targetTracker, spaceKey, result.stdout)
-          if (typeof opts.afterExecute === 'function') opts.afterExecute(args, result.value)
+          const value =
+            typeof opts.transformValue === 'function'
+              ? await opts.transformValue(args, result.value, { sessionId, spaceKey })
+              : result.value
+          const hint = typeof opts.successHint === 'function' ? opts.successHint(args, value) : undefined
+          const finalValue =
+            hint !== undefined && value !== null && typeof value === 'object' && !Array.isArray(value)
+              ? { ...(value as Record<string, unknown>), hint }
+              : value
+          if (typeof opts.afterExecute === 'function') opts.afterExecute(args, finalValue)
           if (typeof opts.deliverFiles === 'function') {
-            deliverToSession(ctx, exec, opts.deliverFiles(args, result.value))
+            deliverToSession(ctx, exec, opts.deliverFiles(args, finalValue))
           }
-          // Value is JSON.parse output of our own payload — fits the tool JSON contract.
-          return result.value
+          // Value is JSON.parse output of our own payload (or a pure transform of
+          // it) — fits the tool JSON contract.
+          return finalValue
         } finally {
           pendingSessionId = undefined
         }
@@ -1477,11 +1845,15 @@ function defineEgoTool(ctx: EgoContext, cfg: EgoRuntimeConfig, opts: EgoToolOpti
 
 // ── plugin entry ────────────────────────────────────────────────────────────
 export function apply(ctx: EgoContext, config: RawConfig = {}): void {
+  // Self-heal the bundled wrapper's exec bit before the first spawn: npm/tar
+  // extraction on some proot/Android hosts drops it to 600 and Chrome then
+  // fails with EACCES before any tool runs (issue #98).
+  if (!IS_WIN) ensureWrapperExecutable()
   // Install the settings bridge first: the live config source (composition
   // entry + user-layer overrides) feeds `chromePath` + cast settings into cfg
   // via getters so every spawn reads the latest value without re-registration.
   const settingKeys = [
-    'chromePath', 'captureBackend', 'streamProfile', 'cdpFps', 'cdpQuality',
+    'chromePath', 'useMockKeychain', 'captureBackend', 'streamProfile', 'cdpFps', 'cdpQuality',
     'cdpMaxWidth', 'cdpBackstopIntervalMs', 'ffmpegFps', 'ffmpegMaxWidth', 'ffmpegBitrateKbps',
     'ffmpegEncoder', 'ffmpegPath', 'githubMirror', 'egoCliArgs', 'chromeArgs',
     'castFpsCap', 'screencastQuality', 'screencastMaxWidth', 'backstopIntervalMs',
@@ -1490,6 +1862,7 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
     'tuiAutoOpenPanel',
     'residentExecutor',
     'residentIdleMin',
+    'rulesPrompt',
   ]
   const entry = Object.fromEntries(settingKeys.filter((key) => config[key] !== undefined).map((key) => [key, config[key]]))
   // DSH 0.1.7：可注册的 settings 命名空间被换成了 loader 条目上的配置文档，用户
@@ -1552,6 +1925,9 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
     // edits take effect on the next spawn / next browser cold start.
     get egoCliArgs() { return resolveConfig(bridge.source() as RawConfig).egoCliArgs },
     get chromeArgs() { return resolveConfig(bridge.source() as RawConfig).chromeArgs },
+    // #93: read on every spawn via resolveEgoEnv, so a settings toggle applies to
+    // the next browser cold start without a host restart.
+    get useMockKeychain() { return resolveConfig(bridge.source() as RawConfig).useMockKeychain },
     // Live getters: the viewport prelude is rebuilt for every call, so a GUI
     // edit takes effect on the next ego_* call without a restart.
     get viewportWidth() { return resolveConfig(bridge.source() as RawConfig).viewportWidth },
@@ -1568,8 +1944,18 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
     // every call, so toggling the setting takes effect on the next ego_* call.
     get residentExecutor() { return resolveConfig(bridge.source() as RawConfig).residentExecutor },
     get residentIdleMin() { return resolveConfig(bridge.source() as RawConfig).residentIdleMin },
+    // Live getter: the rules section reads it on every assembly pass, so toggling
+    // the setting takes effect without re-registering the section.
+    get rulesPrompt() { return resolveConfig(bridge.source() as RawConfig).rulesPrompt },
   }
   const browserState = new BrowserStateStore()
+  // Capture the optional host attachment store for inline screenshots. The
+  // callback only runs on hosts that provide the service; TUI/headless hosts
+  // simply never get it and screenshots keep returning a path.
+  ctx.inject?.(['attachments'], (actx) => {
+    const store = (actx as unknown as { attachments?: AttachmentStoreLike }).attachments
+    if (store !== undefined) attachmentsStore = store
+  })
   const tui = installTui(ctx, browserState)
   installBrowserPanel(ctx, cfg, browserState, tui, {
     createTransport: () => ({ readBrowserState, readTaskSpaceGroups, ensureWorker: makeEnsureWorker(ctx, cfg, ffmpegManager), get: proxyFrom, post: proxyPost }),
@@ -1591,10 +1977,18 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
     }
   }
   const reg = (tool: ToolHandle): void => {
-    // These standalone tools do not take the shared browser lock.
+    // One wrapper for every ego_* tool: record that this process/session has
+    // used the browser (the native rules prompt turns on after this), then add
+    // the observation wrapper for the standalone tools that skip the browser
+    // lock.
+    const execute = tool.execute
+    tool.execute = (args, exec) => {
+      noteEgoToolUse(callingSessionId(exec as ToolExec | undefined))
+      return execute(args, exec)
+    }
     if (['ego_cli', 'ego_script', 'ego_help', 'ego_doctor'].includes(tool.name)) {
-      const execute = tool.execute
-      tool.execute = (args, exec) => observeEgoTool(cfg, tool.name, args as Record<string, unknown>, () => execute(args, exec))
+      const noted = tool.execute
+      tool.execute = (args, exec) => observeEgoTool(cfg, tool.name, args as Record<string, unknown>, () => noted(args, exec))
     }
     const dispose = ctx.tools.register(tool) as unknown as () => void
     // Cordis lifecycle: unregister the tool when the plugin unmounts.
@@ -1605,6 +1999,13 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
   registerLoginImport(ctx, cfg, reg)
   registerActionTools(ctx, cfg, reg)
   registerHelpAndDoctor(ctx, cfg, reg)
+  // Native operating rules (no skill): a system-prompt section that stays empty
+  // until this process has seen an ego_* call. Feature-detected, so a host
+  // without the systemPrompt service is unaffected; `rulesPrompt=false` keeps
+  // the section registered but renders an empty string.
+  rulesSectionRegistered = registerEgoRulesSection(ctx, {
+    isEnabled: () => resolveConfig(bridge.source() as RawConfig).rulesPrompt,
+  })
   // Realtime watch-panel host routes (/api/ego/*). Guarded: only meaningful
   // when the host exposes an HTTP server (web surface); headless safe-no-op.
   // The host service is `webServer` on the web shell (current runner). We only
@@ -1778,6 +2179,9 @@ function registerEgoStatus(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool: T
             path: { type: 'string' },
             exitCode: { type: 'integer' },
             resident: { type: 'object', additionalProperties: true },
+            rulesSummary: { type: 'string' },
+            rulesPrompt: { type: 'object', additionalProperties: true },
+            help: { type: 'string' },
           },
         },
         render: renderText,
@@ -1809,6 +2213,12 @@ function registerEgoStatus(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool: T
               path: cfg.egoBin,
               exitCode: outcome.exitCode,
               resident: residentDiagnostics(cfg),
+              rulesSummary: STATUS_RULES_SUMMARY,
+              rulesPrompt: {
+                enabled: cfg.rulesPrompt,
+                registered: rulesSectionRegistered,
+              },
+              help: 'ego_help discipline / errors',
             }
           } catch (err) {
             return {
@@ -2161,13 +2571,18 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
     t({
       name: 'ego_snapshot',
       description:
-        'Read the current page as text: the full-page semantic tree annotated with [ref=N, loc=...] selectors that ego_click / ego_fill can target. This is the main observation tool for any browser task.',
+        'Read the current page as text: the full-page semantic tree annotated with [ref=N, loc=...] selectors that ego_click / ego_fill can target. This is the main observation tool for any browser task. refs are re-created by every snapshot — always act from the newest one. Set diff=true to get only what changed since the previous snapshot in this task space (cheaper after the first observation); diff mode never returns actionable refs, so take a full snapshot before acting. Canvas/WebGL/custom-drawn content has no semantic nodes: use ego_screenshot for it. Elements inside a cross-origin iframe do appear with a ref — click/fill them by ref, because CSS selectors only search the main document.',
       parameters: {
         space: spaceParam,
         scope: {
           type: 'string',
           description:
             "snapshot scope: 'full_page' (default) or 'only_within_viewport'.",
+        },
+        diff: {
+          type: 'boolean',
+          description:
+            'Compare with the previous snapshot in this session/space/scope and return added/removed/changed lines instead of the full tree. The first diff call returns the full tree as the baseline.',
         },
       },
       buildScript: (args) => {
@@ -2192,13 +2607,25 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
           `  : { ok: true, text, tries }))\n`
         )
       },
+      transformValue: (args, value, context) => {
+        const payload = value as { ok?: unknown; text?: unknown; tries?: unknown } | null
+        if (payload === null || payload.ok !== true || typeof payload.text !== 'string') return value
+        const key = `${context.sessionId ?? '-'}:${String(
+          args.space ?? cfg.defaultSpace,
+        )}:${str(args.scope, 'full_page')}`
+        const tries = typeof payload.tries === 'number' ? payload.tries : undefined
+        return snapshotCache.observe(key, payload.text, {
+          diff: bool(args.diff, false),
+          tries,
+        })
+      },
     }),
   )
   reg(
     t({
       name: 'ego_navigate',
       description:
-        'Open a URL in the task space, or switch to the existing tab for it. Always prefer reusing existing open tabs before opening duplicate URLs. Waits for document load. Returns resulting page info.',
+        'Open a URL in the task space. By default an open tab on the SAME HOST is reused and navigated in place (reuse="origin"); reuse="exact" only switches when that exact URL is open, reuse="none" always navigates the active tab. Waits for document load. Do not navigate again to a URL that is already open.',
       parameters: {
         url: {
           type: 'string',
@@ -2213,45 +2640,31 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
           type: 'number',
           description: 'Load wait timeout in ms (default 20000).',
         },
+        reuse: {
+          type: 'string',
+          description:
+            'Tab reuse policy: "origin" (default) reuses a same-host tab and navigates it in place; "exact" only reuses the exact URL; "none" always navigates the active tab.',
+        },
         tab: tabParam,
         space: spaceParam,
       },
-      buildScript: (args) => {
-        const u = str(args.url, '')
-        // Schema marks url required, but never silently navigate to a
-        // hard-coded example page on a non-conforming empty value — report
-        // back an actionable failure instead.
-        if (u === '') {
-          return `console.log('${SENTINEL}' + JSON.stringify({ ok: false, reused: false, page: null, reason: 'ego_navigate: url is required' }))\n`
-        }
-        // Reuse the current tab in this task space (select a real tab, then
-        // navigate IN PLACE via page.goto) instead of opening a new tab every
-        // time. This keeps the agent's tab count small across a task. If a
-        // tab already shows the exact URL, we switch to it; otherwise we
-        // navigate the active tab so we don't pile up tabs.
-        // NOTE: ensureRealTab() already declares `__tabs`, so reuse it.
-        return (
-          `${useSpace(str(args.space, cfg.defaultSpace))}${ensureRealTab(str(args.tab, ''))}` +
-          `const __existing = __tabs.find(t => t.url.split('#')[0] === ${j(
-            u.split('#')[0],
-          )})\n` +
-          `const tab = __existing ? await browser.switchTab(__existing.targetId) : await page.goto(${j(
-            u,
-          )}, { wait: ${bool(args.wait, true)}, timeout: ${num(
-            args.timeout,
-            20_000,
-          )} })\n` +
-          `const pginfo = await page.info()\n` +
-          `console.log('${SENTINEL}' + JSON.stringify({ ok: true, reused: !!__existing, page: pginfo }))\n`
-        )
-      },
+      buildScript: (args) =>
+        navigateScript({
+          url: str(args.url, ''),
+          reuse: str(args.reuse, 'origin'),
+          wait: bool(args.wait, true),
+          timeout: num(args.timeout, 20_000),
+          tab: str(args.tab, ''),
+          space: str(args.space, cfg.defaultSpace),
+        }),
     }),
   )
   reg(
     t({
       name: 'ego_click',
+      successHint: () => ACTION_SUCCESS_HINT,
       description:
-        'Click an element in the current page. Target with a CSS selector, an xpath=.../loc=.../ref=N value from ego_snapshot, or viewport coordinates.',
+        'Click an element in the current page. Target with a CSS selector, an xpath=.../loc=.../ref=N value from the LATEST ego_snapshot, or viewport coordinates. On a timeout or missing target, re-snapshot and rebuild the locator; do not replay the same selector. For elements inside a cross-origin iframe use the snapshot ref (CSS selectors only search the main document). Set touch=true for touch-first H5/mobile pages that ignore mouse clicks; holdMs presses and holds at the same point (no movement, so it never drags). See ego_help discipline.',
       parameters: {
         selector: {
           type: 'string',
@@ -2276,46 +2689,37 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
           description:
             'Double-click instead of single-click. Useful for opening files/rows or triggering dblclick handlers.',
         },
+        touch: {
+          type: 'boolean',
+          description:
+            'Use touch input (touchStart/touchEnd) instead of mouse for this click. Needed by touch-first H5 games; no touchmove is emitted, so it cannot drag or scroll.',
+        },
+        holdMs: {
+          type: 'number',
+          description:
+            'Press and hold for this many milliseconds (0-5000, default 0) at the same point, then release. No pointer movement is emitted; use ego_drag for dragging.',
+        },
         space: spaceParam,
       },
-      buildScript: (args) => {
-        const sel = str(args.selector, '')
-        const x = args.x as number | undefined
-        const y = args.y as number | undefined
-        if (sel === '' && !(typeof x === 'number' && typeof y === 'number')) {
-          throw new Error(
-            'ego_click: provide either `selector` (CSS/xpath/loc/ref from ego_snapshot) or both `x` and `y` viewport coordinates',
-          )
-        }
-        const dbl = bool(args.double, false)
-        let action
-        if (sel !== '') {
-          const labelOpt =
-            str(args.label, '') !== ''
-              ? `{ label: ${j(str(args.label, ''))} }`
-              : ''
-          action = dbl
-            ? `await page.locator(${j(sel)}).dblclick(${labelOpt})`
-            : `await page.locator(${j(sel)}).click(${labelOpt})`
-        } else {
-          action = dbl
-            ? `await page.mouse.dblclick(${x}, ${y})`
-            : `await page.mouse.click(${x}, ${y})`
-        }
-        return (
-          `${useSpace(str(args.space, cfg.defaultSpace))}${ensureRealTab()}` +
-          `${action}\n` +
-          `const pginfo = await page.info()\n` +
-          `console.log('${SENTINEL}' + JSON.stringify({ ok: true, double: ${dbl}, page: pginfo }))\n`
-        )
-      },
+      buildScript: (args) =>
+        clickScript({
+          selector: str(args.selector, ''),
+          label: str(args.label, ''),
+          x: args.x as number | undefined,
+          y: args.y as number | undefined,
+          double: bool(args.double, false),
+          touch: bool(args.touch, false),
+          holdMs: num(args.holdMs, 0),
+          space: str(args.space, cfg.defaultSpace),
+        }),
     }),
   )
   reg(
     t({
       name: 'ego_fill',
+      successHint: () => ACTION_SUCCESS_HINT,
       description:
-        'Type text into an input field. Target with a CSS selector, xpath=..., loc=..., or ref=N from ego_snapshot.',
+        'Type text into an input field. Target with a CSS selector, xpath=..., loc=..., or ref=N from the LATEST ego_snapshot. On a timeout or missing target, re-snapshot instead of retrying the same selector. For inputs inside a cross-origin iframe use the snapshot ref (CSS selectors only search the main document).',
       parameters: {
         selector: {
           type: 'string',
@@ -2396,7 +2800,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
     t({
       name: 'ego_screenshot',
       description:
-        'Capture a screenshot of the current page (or of a single element if selector is given). Returns the file path of the saved PNG, which you can then read with a vision/image tool.',
+        'Capture a screenshot of the current page (or of a single element if selector is given). Returns the PNG as an inline image (default) plus the saved file path. Take screenshots only when visual evidence is actually needed (layout/rendering, user asked for one, canvas/custom-drawn content, or the target is not in the semantic tree); do not snapshot and screenshot by default.',
       parameters: {
         selector: {
           type: 'string',
@@ -2407,10 +2811,32 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
           type: 'string',
           description: 'Optional absolute output path for the PNG.',
         },
+        fullPage: {
+          type: 'boolean',
+          description:
+            'Capture the whole scrollable page instead of the viewport (page screenshots only; ignored for element screenshots).',
+        },
+        clip: {
+          type: 'object',
+          additionalProperties: false,
+          description:
+            'Capture a viewport-region (page screenshots only). Coordinates are CSS pixels of the current viewport.',
+          properties: {
+            x: { type: 'number', required: true },
+            y: { type: 'number', required: true },
+            width: { type: 'number', required: true },
+            height: { type: 'number', required: true },
+          },
+        },
         deliver: {
           type: 'boolean',
           description:
             'Surface the PNG as a deliverable card in the conversation (default true). Set false to keep it a bare path.',
+        },
+        inline: {
+          type: 'boolean',
+          description:
+            'Return the PNG as an inline image in the tool result so you can see it immediately (default true). Set false when you only need the file path.',
         },
         hideCursor: {
           type: 'boolean',
@@ -2423,18 +2849,49 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
         const sel = str(args.selector, '')
         const pth = str(args.path, '')
         const hideCursor = args.hideCursor !== false
+        const fullPage = args.fullPage === true
+        const clip = args.clip as
+          | { x?: unknown; y?: unknown; width?: unknown; height?: unknown }
+          | undefined
+        const hasClip =
+          clip !== undefined &&
+          typeof clip.x === 'number' &&
+          typeof clip.y === 'number' &&
+          typeof clip.width === 'number' &&
+          typeof clip.height === 'number'
+        if (clip !== undefined && !hasClip) {
+          throw new Error(
+            'ego_screenshot: clip requires numeric x, y, width and height',
+          )
+        }
+        if (sel !== '' && (fullPage || hasClip)) {
+          throw new Error(
+            'ego_screenshot: fullPage/clip only apply to page screenshots, not element screenshots (omit selector)',
+          )
+        }
+        const options: string[] = []
+        if (pth !== '') options.push(`path: ${j(pth)}`)
+        if (fullPage) options.push('fullPage: true')
+        if (hasClip) {
+          options.push(
+            `clip: { x: ${clip!.x}, y: ${clip!.y}, width: ${clip!.width}, height: ${clip!.height} }`,
+          )
+        }
+        const shotOpts = options.length > 0 ? `{ ${options.join(', ')} }` : ''
         const shot =
           sel !== ''
-            ? `await page.locator(${j(sel)}).screenshot(${pth ? `{ path: ${j(pth)} }` : ''})`
-            : `await page.screenshot(${pth ? `{ path: ${j(pth)} }` : ''})`
+            ? `await page.locator(${j(sel)}).screenshot(${shotOpts})`
+            : `await page.screenshot(${shotOpts})`
         return (
           `${useSpace(str(args.space, cfg.defaultSpace))}${ensureRealTab()}` +
           `${hideCursor ? `try { if (ego && ego.hideCursor) await ego.hideCursor() } catch {}\nawait new Promise(r => setTimeout(r, 60))\n` : ''}` +
           `let path\n` +
           `try { path = ${shot} } finally { ${hideCursor ? `try { if (ego && ego.showCursor) await ego.showCursor() } catch {}` : ''} }\n` +
-          `console.log('${SENTINEL}' + JSON.stringify({ ok: true, path }))\n`
+          `console.log('${SENTINEL}' + JSON.stringify({ ok: true, path, fullPage: ${fullPage} }))\n`
         )
       },
+      transformValue: (args, value) => attachScreenshot(ctx, args, value),
+      render: renderScreenshot,
       deliverFiles: (args, value) => {
         const file = (value as { path?: unknown } | null)?.path
         if (args.deliver === false || typeof file !== 'string' || file === '') return []
@@ -2463,7 +2920,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
     t({
       name: 'ego_tabs',
       description:
-        'List, switch, open, or close agent-browser tabs. Use it to keep tab hygiene: list the open pages, switch to one, open a new tab for a URL, or close scratch tabs. Tab ids are stable target ids (also returned by ego_space_open / ego_navigate).',
+        'List, switch, open, or close agent-browser tabs. Use it to keep tab hygiene: list the open pages, switch to one, open a new tab for a URL, or close scratch tabs. list also reports task spaces with their ownership (agent/user) and recent tab titles — never close or take over a user-owned space. Tab ids are stable target ids (also returned by ego_space_open / ego_navigate). After an action that may open a popup/new tab, run action="list" before deciding; never act on a targetId from memory.',
       parameters: {
         action: {
           type: 'string',
@@ -2658,6 +3115,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
   reg(
     t({
       name: 'ego_key',
+      successHint: () => ACTION_SUCCESS_HINT,
       description:
         "Press a keyboard key or shortcut combination on the current page, e.g. 'Enter', 'Tab', 'Control+a', 'Escape', 'ArrowDown'. Useful for forms, shortcuts and navigation. Pass `text` to type a string of characters instead (keyboard.type).",
       parameters: {
@@ -2774,6 +3232,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
   reg(
     t({
       name: 'ego_select',
+      successHint: () => ACTION_SUCCESS_HINT,
       description:
         'Choose an option in a <select> dropdown by value, label, or index (a single value or an array for multi-select).',
       parameters: {
@@ -2970,6 +3429,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
   reg(
     t({
       name: 'ego_check',
+      successHint: () => ACTION_SUCCESS_HINT,
       description:
         'Check (tick) or uncheck a checkbox/radio element. Does nothing if already in the desired state.',
       parameters: {
@@ -3084,9 +3544,14 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
               stdout: { type: 'string', required: true },
               stderr: { type: 'string' },
               result: { type: 'json' },
+              code: { type: 'string' },
+              actionSent: { type: 'boolean' },
+              retry: { type: 'string' },
+              hint: { type: 'string' },
+              error: { type: 'string' },
             },
           },
-          render: renderText,
+          render: renderEgoToolText,
         },
         timeoutMs: TOOL_TIMEOUT_MS,
         execute: async (args: Record<string, unknown>, exec: ToolExec) => {
@@ -3097,7 +3562,15 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
             const result = await runWithStaleSpaceRetry(ctx, cfg, exec, () =>
               rawScriptPrelude(cfg, str(args.tab, ''), str(args.space, cfg.defaultSpace)) + str(args.script, ''),
             )
-            if (!result.ok) throw new Error(result.error)
+            if (!result.ok) {
+              // Same failure contract as the structured tools: the escape hatch
+              // must not be the one place where the model sees a bare string.
+              return {
+                ...failureValue('ego_cli', result.error ?? 'ego_cli call failed'),
+                stdout: stripTargetMarkers(result.stdout),
+                stderr: result.stderr,
+              }
+            }
             recordPinnedTarget(
               cfg.targetTracker,
               scopedTargetKey(sessionId, str(args.space, cfg.defaultSpace)),
@@ -3275,7 +3748,7 @@ function registerHelpAndDoctor(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (too
     defineTool({
       name: 'ego_help',
       description:
-        'Query the built-in ego-browser tool guide. `topic` may be a category (overview/tools/navigate/observe/input/keyboard-mouse/form/wait/network/login/script/doctor) or a specific tool name (e.g. ego_click). Returns the matching usage notes. Call this when unsure which eyebrow tool to use.',
+        'Query the built-in ego-browser guide. `topic` may be a category (overview/tools/navigate/tabs/observe/input/keyboard-mouse/form/wait/network/download/captcha/login/login-import/script/doctor/discipline/errors/screenshots/gui-test) or a specific tool name (e.g. ego_click). `topic=list` lists what this host offers. Read `discipline` before a multi-step task, `errors` when a tool reports a failure code, and `gui-test` for black-box UI testing.',
       parameters: {
         topic: {
           type: 'string',
@@ -3298,17 +3771,23 @@ function registerHelpAndDoctor(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (too
       timeoutMs: 10_000,
       execute: async (args: Record<string, unknown>) => {
         const q = str(args.topic, '').trim().toLowerCase()
-        const key = Object.prototype.hasOwnProperty.call(EGO_HELP_INDEX, q) ? q : ''
-        const text = key
-          ? EGO_HELP_INDEX[key]!
-          : (q
-              ? `未找到 topic "${q}"。可用: ` +
-                Object.keys(EGO_HELP_INDEX)
-                  .filter((k) => k !== 'overview')
-                  .join(', ') +
-                '\n\noverview: ' +
-                EGO_HELP_INDEX.overview
-              : EGO_HELP_INDEX.overview)
+        const env = { platform: process.platform }
+        if (q === 'list') {
+          return { ok: true, topic: 'list', text: renderEgoHelpList(env) }
+        }
+        const entry = Object.prototype.hasOwnProperty.call(EGO_HELP_DOCS, q)
+          ? EGO_HELP_DOCS[q]
+          : undefined
+        if (entry !== undefined) {
+          const text = isEgoHelpVisible(q, env)
+            ? entry.text
+            : `${entry.text}\n\n（当前平台不可用：该主题仅在 macOS / Windows 提供）`
+          return { ok: true, topic: q, text }
+        }
+        const available = Object.keys(EGO_HELP_DOCS).filter((name) => isEgoHelpVisible(name, env))
+        const text = q
+          ? `未找到 topic "${q}"。可用: ${available.filter((name) => name !== 'overview').join(', ')}\n\noverview: ${EGO_HELP_DOCS.overview!.text}`
+          : EGO_HELP_DOCS.overview!.text
         return { ok: true, topic: q || 'overview', text }
       },
       presentCall: (args: unknown) => ({ card: 'generic', title: toolCallTitle('ego_help', args), kind: 'other', rawInput: null }),
@@ -3345,6 +3824,12 @@ function registerHelpAndDoctor(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (too
         } else {
           lines.push(`browser binary: ${chrome || '(none found — set chromePath in settings, or set EGO_LINUX_CHROME, or install Chrome/Edge/Brave; on Termux/Android: pkg install chromium)'}`)
         }
+        if (!IS_WIN) {
+          const wrapperExec = ensureWrapperExecutable()
+          lines.push(`wrapper: ${BUNDLED_WRAPPER}`)
+          lines.push(`wrapper executable: ${wrapperExec ? 'yes' : 'no (chmod 755 failed; set EGO_LINUX_CHROME_BIN)'}`)
+          if (chrome) lines.push(`wrapper chrome: ${process.env.EGO_LINUX_CHROME_BIN || chrome}`)
+        }
         // User-configured extra CLI args (effective after filtering). ego-CLI
         // args take effect on the next ego_* call; Chrome args only on the next
         // browser cold start (the browser is a singleton — run `ego-browser
@@ -3353,6 +3838,11 @@ function registerHelpAndDoctor(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (too
         const chrArgs = filterArgs(cfg.chromeArgs ?? '', CHROME_BLOCKED)
         lines.push(`egoCliArgs (effective): ${cliArgs.length ? cliArgs.join(' ') : '(none)'}`)
         lines.push(`chromeArgs (effective, next cold start): ${chrArgs.length ? chrArgs.join(' ') : '(none)'}`)
+        // #93: macOS 27 + Chrome 156 only persists cookies with --use-mock-keychain.
+        lines.push(`useMockKeychain (macOS cookie fix): ${cfg.useMockKeychain ? 'on' : 'off'}`)
+        if (process.platform === 'darwin' && !cfg.useMockKeychain) {
+          lines.push('  hint: if task-space logins vanish after a browser restart, enable "macOS cookie fix" (issue #93)')
+        }
         // state dir + runtime state
         const isWin = process.platform === 'win32'
         const e = process.env
@@ -3420,10 +3910,14 @@ function registerHelpAndDoctor(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (too
               result: { type: 'json' },
               durationMs: { type: 'integer' },
               timedOut: { type: 'boolean' },
+              code: { type: 'string' },
+              actionSent: { type: 'boolean' },
+              retry: { type: 'string' },
+              hint: { type: 'string' },
               error: { type: 'string' },
             },
           },
-          render: renderText,
+          render: renderEgoToolText,
         },
         timeoutMs: TOOL_TIMEOUT_MS,
         execute: async (args: Record<string, unknown>, exec: ToolExec) => {
@@ -3443,12 +3937,11 @@ function registerHelpAndDoctor(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (too
             const durationMs = Date.now() - start
             if (!result.ok)
               return {
-                ok: false,
+                ...failureValue('ego_script', result.error ?? 'ego_script call failed'),
                 stdout: stripTargetMarkers(result.stdout),
                 stderr: result.stderr,
                 durationMs,
                 timedOut: false,
-                error: result.error,
               }
             recordPinnedTarget(
               cfg.targetTracker,

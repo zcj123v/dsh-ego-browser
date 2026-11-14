@@ -87,6 +87,21 @@ export interface WebServerLike {
   register?(opts: RegisterRouteOptions): () => void
 }
 
+/** Serializable reference returned by the host attachment service. */
+export interface ImageAttachmentRefLike {
+  attachmentId: string
+  mediaType: string
+  bytes: number
+  width: number
+  height: number
+  name?: string
+}
+
+/** Structural subset of the host `ctx.attachments` service used by ego_screenshot. */
+export interface AttachmentStoreLike {
+  saveImage(input: { data: Uint8Array; mediaType: string; name?: string }): Promise<ImageAttachmentRefLike>
+}
+
 export interface HttpServerLike {
   get?(path: string, handler: RouteHandler): unknown
   post?(path: string, handler: RouteHandler): unknown
@@ -138,7 +153,11 @@ export interface ResolvedConfig {
   residentExecutor: boolean
   /** Minutes without an ego_* call before the resident process is stopped. 0 = keep until unmount. */
   residentIdleMin: number
+  /** Inject the compact browser rules section into the system prompt after the first ego_* call. */
+  rulesPrompt: boolean
   chromePath: string
+  /** macOS only: pass `--use-mock-keychain` to Chrome so cookies flush to disk (issue #93). */
+  useMockKeychain: boolean
   captureBackend: 'auto' | 'cdp' | 'ffmpeg'
   streamProfile: 'low' | 'balanced' | 'high'
   cdpFps: number
