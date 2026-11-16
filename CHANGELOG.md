@@ -2,12 +2,64 @@
 
 所有对用户可见的变更集中在各版本号下。格式遵循 [Keep a Changelog](https://keepachangelog.com/)，版本语义遵循 [SemVer](http://semver.org/)。
 
-## [0.9.14-fix1] - 2026-11-14 — 吸收上游 v0.9.14
+## [0.13.0] - 2026-11-15 — 回放与观察窗幽灵光标
 
-- 吸收上游 v0.9.12–v0.9.14（macOS Cookie 落盘修复开关 #93；规则提示段、结构化失败契约、ego_navigate reuse、ego_snapshot diff、help 注册表、观察窗宿主主题化、ego_screenshot 内联图片/fullPage/clip、ego_click touch/holdMs、密码掩码、wrapper 执行位自愈与 PATH 浏览器探测 #98）。
-- 保留上游尚未覆盖的侧栏 ghost-drag guard（上游 0.9.13 UI 重做仍保留 beginResize 载体，守卫随自动合并存活）及回归、注入 platform 与原生路径测试修复。
-- 重新构建 lib/bin，使用 npm pack 并检查 wrapper 执行位；节点验收单独记录。
+### 新增
+- **`ego_replay`**：读取 `trajectory` JSONL，按顺序通过同一套 ego_* 脚本构建器重新执行；返回逐步骤 ok/error，失败即停（可配置 `stopOnError:false`）。脱敏的 `ego_fill` / `ego_key` 文本跳过，不把 `<redacted>` 当真实输入；回放时忽略旧的 `snapshotId`，由回放过程重新观察。
+- **观察窗幽灵光标（P2-6）**：host 在 `ego_click` / `ego_hover` 后广播 SSE `cursor` 事件，前端在实时画面上叠加带渐隐动画的光标/点击波纹；不改变页面 DOM，也不影响截图。
 
+### 测试
+- 全量：**453 passed / 8 skipped**；typecheck/build 通过。
+- `ego_replay` 与幽灵光标需重启 DSH 后真实浏览器验证。
+
+## [0.12.0] - 2026-11-15 — 轨迹记录 + 原生能力兜底
+
+### 新增
+- **`trajectory` / `recordText` 设置**：开启后每个会话写一份 JSONL 轨迹到 `~/.dsh/plugin-data/ego-browser/trajectories/<session>.jsonl`，记录 tool / args / ok / code / actionSent / durationMs / url / space / snapshotId；默认关闭。
+- **默认脱敏**：`ego_fill` / `ego_key` 的 `text` / `value` 默认写 `<redacted>`，只有 `recordText:true` 才记录原文。
+- **`scripts/replay.mjs`**：读取轨迹 JSONL，校验完整性并输出有序回放计划（`--json` 可交给能执行工具调用的宿主）；失败步骤、非法行会返回非零。真实自动重发仍需宿主工具执行入口。
+- **原生对话框兜底**：检测到 `cua_driver_native__*` 时，`ego_help` 增加 `native` 主题，系统规则提示文件选择/打印/证书/权限弹窗改用桌面工具；不封装、不耦合 CUA 工具。
+
+### 测试
+- 新增 `tests/trajectory.test.ts`：JSONL 字段、脱敏、关闭时不落盘。
+- 新增 `tests/help-topics.test.ts` native 可见性用例。
+- 全量：**453 passed / 8 skipped**；typecheck/build 通过。
+
+## [0.11.0] - 2026-11-15 — 观察成本分级：子树 / 截断 / 续读
+
+### 新增
+- **`ego_snapshot` 作用域裁剪（P1-3）**：`subtreeRef` 只返回指定 ref 的子树；`maxChars` 默认 24000，超出时返回 `truncated:true` + `continuation`；`continuation` 绑定 `snapshotId`，旧代次重新快照会返回 `STALE_REF`。所有裁剪在插件侧完成，不依赖 runtime 扩展。
+
+### 测试
+- 新增 `tests/snapshot-slice.test.ts`：子树缩进裁剪、maxChars 截断、续读游标、非法 ref/越界/格式校验。
+- 全量：**449 passed / 8 skipped**；typecheck/build 通过。
+
+## [0.10.0] - 2026-11-15 — CUA 启发 P0：动作后置断言 + 快照代次
+
+### 新增
+- **`ego_verify`**：1–8 个 `selector` / `text` / `value` / `url` / `count` 谓词 AND 组合，支持 `timeoutMs`、`stableSamples`、`pollMs`。返回 `verdict: satisfied | unsatisfied | unknown`；`unknown`（例如页面被对话框阻塞）永不等于成功。一次 `page.evaluate` 评估全部谓词，页面内轮询，不反复 spawn。
+- **`snapshotId` + `STALE_REF`**：`ego_snapshot` 返回快照代次；`ego_click` / `ego_fill` / `ego_check` / `ego_select` / `ego_hover` / `ego_drag` 可传 `snapshotId`。旧代次在动作发送前 fail-closed：`code:STALE_REF`、`actionSent:false`、`retry:reobserve`。不传 `snapshotId` 时行为不变。
+- `ego_help` 的 tools/errors/observe/discipline 与系统规则同步更新。
+
+### 测试
+- 新增 `tests/verify-snapshot.test.ts`：谓词匹配、URL glob、非法谓词、快照代次推进/diff 保持、STALE_REF 分类。
+- 全量：**445 passed / 8 skipped**；typecheck/build 通过。
+
+## [0.9.15] - 2026-11-14 — Windows 焦点 / 观察窗 / 弹窗与标签修复（#99–#104）
+
+### 修复
+- **#99 Windows 有头模式不再隐式置顶**：transport 拦截模型侧 `Target.activateTarget` / `Page.bringToFront`，保留 active 记账；`Target.createTarget` 使用 `background:true`，并按 session 补 `Emulation.setFocusEmulationEnabled` 保证后台页仍能渲染/截图。`ego-browser --open` 仍保留用户主动抬窗。
+- **#100 反向代理子路径**：观察窗的 `/api/ego/*`、`/ego/api/*` 与 SSE 全部按 `<base href>` 计算部署前缀，不再请求代理根路径。
+- **#101 移动端实时画面比例**：去掉 `max-height:50vh`，body/liveview/stage 改为 flex 填满，图片 `object-fit:contain` 等比铺满可用区域。
+- **#102 截图交付卡**：`ego_screenshot` 的 `deliver` 改为显式 opt-in（默认 `false`），避免手机/无桌面宿主生成空白交付卡。
+- **#103 观察窗 about:blank**：新建 space 不再激活空白 anchor；持久 Profile 下若已有真实页面，新 space 的 tab 以该 URL 起步（仍独立），worker 的 `activeTargetId()` 也优先真实页而不是 `/json/list[0]`。
+- **#104 原生弹窗与 target=_blank**：`Page.javascriptDialogOpening` 立即默认 dismiss，避免 renderer 卡死；`listTabs()` 的 fallback 接受 opener 所属页面。
+
+### 测试
+- 新增 `tests/issue-99-104-regressions.test.ts`，覆盖这 6 个修复的关键路径。
+- 全量：**439 passed / 8 skipped**；typecheck/build 通过。
+
+## [0.9.14] - 2026-11-10 — 视觉观测与触摸操作增强（DEV1 开发中，未发布）
 
 ### 新增
 - **`ego_screenshot` 默认内联图片**：截图同时返回 `{ path, attachment }`，渲染为 image block，模型当轮即可看到画面，不再需要额外 `read_image`。依赖宿主 `ctx.attachments.saveImage()`；没有附件服务（TUI/无头/旧宿主）或保存失败时自动退回“仅路径”，不影响截图本身。新增 `inline:false` 可只保留路径。
@@ -68,13 +120,6 @@
 - `tests/env.test.ts`：macOS 注入 `EGO_LINUX_USE_MOCK_KEYCHAIN=1`、关闭时不注入、Windows/Linux 不注入、用户环境变量优先。
 - `tests/tui-integration.test.ts`：同步 manifest 字段列表（含新字段）。
 
-## [0.9.11-fix1] - 2026-11-09 — 吸收上游 v0.9.11
-
-- 吸收上游 v0.9.8–v0.9.11（ego_tabs space 去重、JSON 参数归一、X display 失效检测、标签页定位、面板刷新/最大化、cast worker 状态路径与退避）。
-- 保留上游尚未覆盖的侧栏 ghost-drag guard 及回归、注入 platform 与原生路径测试修复。
-- 重新构建 lib/bin，使用 npm pack 并检查 wrapper 执行权限；节点验收单独记录。
-=======
-
 ## [0.9.11] - 2026-11-06 — cast worker 状态路径修复 / macOS Cookie 诊断
 
 ### 诊断
@@ -128,11 +173,6 @@
 
 ### 测试
 - 新增 `tests/tabs-script.test.ts`（13 项）：用运行时同款 `new AsyncFunction(...)` 编译四个 action 的生成脚本，断言 `const task` 恰好声明一次、守卫在声明之后、#87 能力文案齐全、缺 `targetId`/未知 action 的早退分支仍可编译。
-## [0.9.7-fix1] - 2026-10-30 — 吸收上游 v0.9.7
-
-- 吸收上游 v0.9.5–v0.9.7 的运行时、会话空间、交付物和观察窗更新。
-- 保留上游尚未覆盖的侧栏 ghost-drag guard 及其回归、注入 platform 和原生路径测试修复。
-- 重新构建 lib/bin，使用 npm pack 并检查 wrapper 执行权限；节点验收单独记录。
 
 ## [0.9.7] - 2026-10-29 — egoBin 运行时选型 / 官方 ego lite 文档 / ego_tabs 能力降级
 
@@ -173,38 +213,6 @@
 
 ### 新增
 - **PR #83（社区 @mecamangeg）**：修复多标签时结构化工具总是切到第一个 tab / `ego_script` 没有 tab 选择的问题——新增 per-space tab cursor + `@@EGO_TARGET@@` side channel；`ego_navigate`/`ego_script`/`ego_cli` 支持显式 `tab`；新增 `viewportWidth` / `viewportHeight` / `deviceScaleFactor`（HiDPI 下避免移动版布局）；`ego_select` 回退 value → label → index。源码已 rebase 到 0.9.4 并用当前工具链重建，新增 25 个测试。
-
-## [0.9.4-fix1] - 2026-10-27 — 吸收上游 v0.9.4（ghost-drag 守卫；观察窗缩放改由上游覆盖）
-
-### 合并
-- **并入上游 `Fisfzy/dsh-ego-browser` v0.9.4**（`cf11822`）：Chrome 风格侧栏 UI、一键登录态（MV3 扩展桥接 + 常驻回环桥）、`ego_tabs`、`ego_login_import` 双安全路径（#69 E 安全复制 + A 扩展桥接）、TUI 集成、常驻执行器、`/api/ego/window-size` 尺寸同步等，逐条见下方上游条目。以 `git merge v0.9.4` 完成，**未使用 `-X ours/theirs` 整体偏向，未 rebase 已推送历史**。
-- **仅 3 个类别的文件需要人工取舍**：`src/client/index.ts` 取上游整份（fork 的浮动观察窗及其缩放/幽灵拖拽实现已无落点）；`src/client/panel-size.ts` 与 `tests/panel-size.test.ts` 删除；生成产物（`lib/`、`bin/`）不手工合并，合并后在 `src/` 上重跑 `pnpm build` 统一重新生成。
-- `CHANGELOG.md` / `README.md`：以上游 v0.9.4 文档为基线，本 fork 的版本说明与历史条目并入（历史条目降级收录在本文件末尾「附：fork 历史版本记录」）。
-
-### fork 自有功能 → 上游映射
-| fork 自有功能（0.8.6-fix2 / fix3） | 上游 v0.9.4 现状 | 本次取舍 |
-|---|---|---|
-| 观察窗面板自由缩放（`panel-size.ts`：宽 360~min(90vw,1200)、高 280~78vh、localStorage 记忆、双击复位） | **已被上游覆盖且更完整**：v0.9.1 侧栏尺寸同步开关 + 右侧/底部/右下角手柄（按拖动**增量** 1:1 改真实窗口，`POST /api/ego/window-size` + CDP `Browser.setWindowBounds`）+ 16:9 / 4:3 / 21:9 / 1:1 / 9:16 比例预设；v0.9.3 已删除浮动 FAB / 浮窗 | **移除 fork 实现**：`src/client/panel-size.ts` 与 `tests/panel-size.test.ts` 删除，缩放一律走上游 `/api/ego/window-size`；不恢复旧浮动 UI |
-| 幽灵拖拽守卫（pointerup 丢失 → `active` 残留 → 裸 hover 即继续 resize） | **上游未覆盖**：上游 `beginResize` 的 `onMove` 不校验 `ev.buttons`，拖拽中丢失 up 后 hover 仍会继续发 window-size 请求 | **保留为最小修复**：`onMove` 计算/发送增量前检查 `ev.buttons === 0`，调用同一个 `onUp` 并立即返回；不新增第二套清理，也不引入第二个 resize API |
-
-### 修复
-- **幽灵拖拽（移植到上游 `beginResize` 载体）**：`onMove` 首行加 `if (ev.buttons === 0) { onUp(); return }`。按键已松却还在收 move 即幽灵拖拽铁证；收尾统一走原有 `onUp`（移除 move/up/cancel 三个监听），不新增清理路径。
-- 回归测试：`tests/client-input.test.ts` 新增客户端契约用例（stage resize 遇到 `buttons===0` 必须走统一 `onUp`、移除 move/up/cancel 监听且不再发送 window-size 请求），先在上游处理器上 RED、补丁后 GREEN。
-
-### 兼容性修复（跨平台测试一致性，非 fork 功能差异）
-- `src/worker/capture-ffmpeg.ts`：`selectEncoder` 的 darwin 候选分支与 `buildCaptureInput` 调用统一使用**注入的** `platform`（上游仍读 `process.platform`）。否则在 macOS 上跑 Windows（Media Foundation）用例时探测参数不含 `gfxcapture=hwnd=<hwnd>`，`tests/capture-ffmpeg.test.ts` 必红——上游无 CI 故未暴露。
-- `tests/login-import.test.ts`：`profilesFromLocalState` 用例改用 `join(tmpdir(), 'ud')` 构造原生路径——上游把期望值硬编码为 `C:\\UD\\Default`，而实现走 `node:path` 的 `join()`，POSIX 下返回 `C:\\UD/Default`，在 macOS 上必红。
-
-### 兼容性声明
-- `package.json` / `dsh-plugin.json` 的**依赖声明整体取上游**：`dsh.engines.dsh` 与 6 个 peer 声明为 `>=0.1.2-rc.1`，devDependencies 恢复上游清单。理由：合并后在 pnpm 12.4.2 下 `install` / `typecheck` / `test` 全通过，fork 以往额外声明的 SDK devDependencies（`dsh-settings` / `dsh-tools` / `cordis` / `dsh-llm` / `dsh-scope`）与 `^0.1.5-rc.1` 收紧均为 rc 时代产物，已无必要；`pnpm-workspace.yaml` 亦取上游版本（实测安装后未发生 `minimumReleaseAgeExclude` 追加改写）。
-
-### 验证
-- `pnpm install --no-frozen-lockfile`（pnpm 12.4.2；仓库不追踪 `pnpm-lock.yaml`，不为补锁文件扩大差异）。
-- `pnpm typecheck`：通过（host + client 两个 program）。
-- `pnpm test`：**38 文件 passed + 3 skipped；259 passed / 7 skipped**（新增 ghost-drag 回归 1 项；跳过者为需真实 Chrome / 非本机平台的 e2e 门控用例）。
-- `pnpm build`：tsdown 重新生成 `lib/index.js`、`lib/client.js`（+map）、`bin/ego-cast-worker.mjs`（+map）。
-- **`npm pack`（不是 `pnpm pack`）**：tarball 版本 `0.9.4-fix1`，内容与 SHA-256 见本轮任务报告。**打包必须用 `npm pack`**：pnpm 12.4.2 的 `pack` 会把 `bin/ego-cast-worker.mjs`、`bin/ego-chrome-wrapper.sh`、`runtime/ego-linux/bin/ego-browser.mjs` 归一成 `0644`，而插件把 wrapper 作为 `EGO_LINUX_CHROME` 直接 `spawn`（`src/index.ts:391`），执行位是载荷的一部分；`npm` 12.0.2 的 `pack` 保留 `0755`（与上一版 `0.9.0.tgz` 一致）。两个工具的包文件清单逐条相同（51 条），差异仅在文件 mode。
-- **尚未在真实 DSH 宿主 / 节点上做安装与工具调用验收**（与前几轮同样的诚实标注）；本轮只交付源码候选，不部署、不重启任何节点。
 
 ## [0.9.4] - 2026-10-27 — Chrome 风格 UI / 一键登录态 / ego_tabs
 
@@ -545,120 +553,3 @@ sidebar Tab 集成：当 `dsh-better-sidebar` 可用时，实时查看窗注册�
 - 缩放/拖拽/复位、动态轮询（活跃 2s / 静止 8s）、导航复用 tab。
 - `bin/ego-cast-worker.mjs`：attach 到 agent 正在用的浏览器，CDP 实时推帧，崩溃自动重启。
 - 开箱即用：`bin/ego-chrome-wrapper.sh` 随包自带，root/无头自动 `--no-sandbox`。
-
----
-
-## 附：fork 历史版本记录（0.8.x 锁步期 / `-fix` 系列）
-
-> 以下条目保留自 fork 自身版本线（`0.8.4` 首版 → `0.8.6-fix3`），仅为历史留存，不代表当前实现形态：
-> 「观察窗面板自由缩放」已由上游 v0.9.1 的尺寸同步 / 比例预设 / 边缘手柄覆盖；「幽灵拖拽修复」在 `0.9.4-fix1` 以最小补丁移植到上游 `beginResize`，仅作代码层防御；条目里提到的浮动 FAB / 浮窗已在收到上游 v0.9.3 时移除。**2026-10-27 用户确认：观察入口已改为 DSH 右侧边栏的侧边抽屉，旧拖拽交互不再使用，验收不再以鼠标拖拽为准。**
-
-### [0.8.6-fix3] - 2026-10-12 — 幽灵拖拽修复（手柄 hover 即触发 resize）
-
-#### 修复
-- **拖拽状态残留**：`.6` 实测报告——鼠标未按下、仅在手柄上移动就持续触发 resize。根因是 `active` 标志只能靠 `pointerup`/`pointercancel` 复位，任一丢失（窗口边缘外释放、指针捕获被宿主 web 层干扰）后永久残留，后续 hover 的 pointermove 被当作拖拽中。三重防御：
-  1. **按键兜底（决定性）**：pointermove 时 `e.buttons` 左键位为 0 → 立即收尾——按键已松却还在发 move 即幽灵拖拽铁证；
-  2. 监听 `lostpointercapture`（capture 意外丢失即收尾；up 后的隐式释放也会触发，`finish()` 以 `!active` 幂等防重）；
-  3. `pointerdown` 增加 `isPrimary` 检查（多指针设备）。
-- 收尾统一为 `finish()`：复位标志、移除 `.dsh-ego-resizing`、释放捕获、写 localStorage。
-
-#### 验证
-- typecheck（host + client）通过；vitest 147 passed / 5 skipped；build 重生成。`.6` 实机回归随部署进行（正常拖拽/松手后 hover 不再 resize/窗外释放后回扫手柄无残留）。
-
-### [0.8.6-fix2] - 2026-10-12 — 观察窗面板自由缩放（fork 功能新增）
-
-#### 新增
-- **观察面板右下角拖拽手柄**：自由调整宽高——宽 `360px ~ min(90vw, 1200px)`、高 `280px ~ 78vh`（保持既有 78vh 上限语义），拖拽实时跟随（pointer capture），松开写入 `localStorage['dsh.ego.watch.panelSize']`，刷新/重开后恢复；视口缩小后恢复时按当前视口 clamp 而不是丢弃。**双击手柄复位**：清除存储并回到默认（宽 408px、高度自适应内容）。
-- **历史侧栏宽度叠加**：打开侧栏时面板宽 = 用户宽 + 232（侧栏 224 + 间距），替代原写死的 `640px`；关闭回落用户宽；叠加后仍受同一 clamp 上限约束。`snapPanelToFab` 的吸附宽度改用实际渲染宽（`offsetWidth`），适配任意用户尺寸。
-
-#### 设计要点
-- 点击坐标映射 `browserXY` 不动：它按 `getBoundingClientRect()` 实时换算，面板任意尺寸下点击精度不受影响。
-- 尺寸规则抽为纯模块 `src/client/panel-size.ts`（`clampPanelSize`/`parsePanelSize`），tsdown 打平进单个 `lib/client.js`（浏览器仍只加载一个文件，遵守「单文件注入」约束）。
-- 弹出动画 transition 仅 opacity/transform/visibility，不涉宽高，拖拽无需停动画；拖拽中仅加 `.dsh-ego-resizing` 关闭 transition 以防万一。
-
-#### 验证
-- `pnpm typecheck`（host + client）通过；`pnpm test` **21 文件 / 147 passed / 5 skipped**（新增 `tests/panel-size.test.ts` 9 项：clamp 边界/取整、drawer 叠加、parse 合法/非法/越界-clamp/非有限数拒绝）；`pnpm build` 重生成产物（client 467.95 kB）。
-- `.6` 实机验收随部署进行（拖拽跟手/记忆/双击复位/drawer 回落/zoom 后点击精度）。
-
-### [0.8.6-fix1] - 2026-10-12 — 吸收上游 v0.8.6（#61 数据丢失修复 / 0.1.7+ settings 适配 / captcha 误报）
-
-#### 合并
-- **并入上游 `Fisfzy/dsh-ego-browser` 的 10 个提交**（`master` @ `dfde572`，v0.8.6）。合并前本 fork 为 0.9.0（已含上游 v0.8.5 全部内容）。以 `git merge v0.8.6` 完成，未使用整体偏向策略、未 rebase 已推送历史。
-- 上游带来的关键内容见下方「上游 v0.8.6」条目：#61 cookie 库数据丢失修复链（强杀源实例 + 无条件还原校验）、#60 假成功修复（输出 schema 补全 + 写入服务端读回比对）、DSH 0.1.7+ settings 适配（**运行时探测**：有 `register` 走旧设置卡，无则走 0.1.7 forms/插件页行配置——0.2.0-rc.2 宿主走新分支）、#62 captcha 误报修复、`disableFrameRelay` 开关（PR #55）。
-
-#### 版本号
-- **`0.9.0` → `0.8.6-fix1`**：首次应用 2026-10-10 版本号规则（`<上游版本>-fix<N>`，吸收新上游版本后前缀跟上游、N 重置为 1）。旧 `0.9.0` 是 0.9 时代「锁步自编」规则的产物，不延续。`-fix1` 属 semver 预发布段，装机一律 exact 锁定。
-
-#### 冲突消解（3 个文件）
-- `package.json`：`version` 取 `0.8.6-fix1`；`description` 尾注改「merges upstream v0.8.6」；`engines.dsh`、6 个 peerDependencies 与 SDK devDependencies **保留 fork 侧 `^0.1.5-rc.1`**（上游仍是宽 `>=0.1.2-rc.1` 且无 SDK devDeps；0.9.0 轮同款裁定）。
-- `CHANGELOG.md`：fork 历史全保留；上游 v0.8.6 条目标题加「上游」前缀按时间线并入顶部；上游 0.8.5 标题行与 fork 已收录的「（上游）」条目重复，丢弃。
-- `bin/ego-cast-worker.mjs`：构建产物不手工合并，合并后 `pnpm build` 统一重新生成（0.9.0 轮同款流程）；`lib/` 下自动合并的产物同样被 build 覆盖。
-
-#### 验证
-- `pnpm install`：pnpm 12.4.2，SDK devDependencies 仍解析到 `^0.1.5-rc.1` 线（上游新代码用防御式探测 + 类型断言写法，无需升 SDK 锁定）。
-- `pnpm typecheck`：通过（host + client 两个 program）。
-- `pnpm test`：**20 文件 passed + 1 skipped；138 passed / 5 skipped**（较 0.9.0 轮新增上游 frame-relay 8 项 + gateway-frame-relay 3 项；跳过者为需真实 Chrome 的 e2e 环境门控用例）。
-- `pnpm build`：tsdown 重生成 `lib/index.js`（166.0 kB）、`lib/client.js`（158.6 kB）+ map、`bin/ego-cast-worker.mjs`（180.9 kB）+ map；合并进来的 `lib/`/`bin/` 自动合并产物全部被覆盖。
-- **login-import 状态核对**：a798621 的 kill-switch（`LOGIN_IMPORT_DISABLED`）已在 9cf27d4 移除——v0.8.6 里该工具是**修复后恢复启用**（强杀源实例 + 无条件还原校验 + 服务端写回比对），非保持禁用。
-- **尚未在真实 DSH 宿主上做安装/工具调用验收**（同 0.9.0 轮诚实标注）；节点验收随 fleet 0.2.0-rc.2 部署进行，结果记根仓当日日志。`engines.dsh` 保持 `^0.1.5-rc.1`——严格 semver 下不匹配 0.2.0-rc.2（三元组不同），fleet 经 file: tarball 安装不受阻断（0.9.0 已在该宿主形态运行，先例沿用）。
-
-### [0.9.0] - 2026-09-19 — 合并上游 v0.8.5（登录态导入 / 空闲回收 / 观察窗修复群）
-
-#### 合并
-- **并入上游 `Fisfzy/ego-browser` 的 35 个提交**（`master` @ `2d9ad51`，v0.8.5）。合并前本 fork 落后 35 个提交、领先 4 个。本次以 `git merge upstream/master` 完成；**未使用 `-X ours/theirs` 之类整体偏向策略，也未 rebase 已推送历史**。回退锚点：本地分支 `backup/pre-upstream-merge-20260919`（= 合并前 `b4ef9c4`）。
-- 上游带入的功能与修复：`ego_login_import` 工具 + 设置卡导入区块 + `POST /api/ego/login-import` 路由（#46）、`idleTimeoutMin` 空闲自动回收（#47）、观察窗「弹出窗口」（#51）、滚动后 viewport 截图全白（PR #50）、观察窗抢走聊天外链（#48）、浏览器重启后 task space 悬空、多会话观察窗定位（#53 / PR #54）、观察窗英文 i18n（PR #52）、观察窗 worker 启动链修复（#34 / #38 / #40 / #43）、Electron 宿主 `ELECTRON_RUN_AS_NODE`（#42）、worker 宕机时 quiet SSE（#39 / PR #44）、`isolateSpaces` 沙盒开关（PR #31）、README 版本兼容矩阵（PR #36）。
-
-#### 冲突消解（9 个文件，逐个人工处理）
-- `src/client/index.ts`：**仅注释措辞冲突**。两侧代码完全一致（`inject = ['slots', 'locale', 'connection']`）——上游 `8e77b83` 与本 fork `9ebdfe4` 独立修掉了同一个「静态 inject `betterSidebar` 导致宿主 web boot 永久 pending」缺陷。取上游注释（对 pending 机制描述更准确），fork 修复本身由此天然保留。
-- `package.json`：取本 fork 的 `version` / `description`（`engines.dsh`、6 个 peerDependencies 与 SDK devDependencies 的 `^0.1.5-rc.1` 声明为本 fork 独有；上游仍是 `>=0.1.2-rc.1` 且无显式 SDK devDependencies）；版本号按本次新版本改写。
-- `pnpm-workspace.yaml`：**保留本 fork 的既定写法**（`allowBuilds: esbuild: true` 的 pnpm 12 形式 + `minimumReleaseAgeExclude: ['@deepseek-ai/*']` scope 通配）。上游新增的旧式 `onlyBuiltDependencies: [esbuild]` 与之语义重复，丢弃。
-- `README.md`：保留上游新增的 `### 版本兼容矩阵` 结构与徽章区块，同时保留本 fork 的「DSH 版本支持」段并更新到 v0.9.0；修正自动合并带入的上游声明（徽章与矩阵行的 DSH 地板改回本 fork 的 `^0.1.5-rc.1`，并保留「低于地板用 v0.8.5」的指引）。
-- **生成产物**（`lib/index.js`、`lib/client.js`、`lib/client.js.map`、`bin/ego-cast-worker.mjs`）：不手工合并构建产物，统一在合并后的 `src/` 上跑 `pnpm build` 重新生成（`tsdown` 的 host / client / worker 三个 target），保证产物与合并后源码一致。
-
-#### 保留的 fork 侧改动（逐条核对）
-- **betterSidebar 静态 inject 移除**：与上游 `8e77b83` 合流；重建后的 `lib/client.js` 中 `inject` 仍为 `["slots","locale","connection"]`，`betterSidebar` 只以 `ctx.get` / `ctx.inject` 防御式探测出现。
-- **Windows gfxcapture 探测分支修复**（`src/worker/capture-ffmpeg.ts`，来自 0.8.6）：上游自合并基点起**未改动**该文件，合并后 `selectEncoder` 仍使用注入的 `platform`（`platform === 'darwin'`）并向 `buildCaptureInput` 透传 `platform`，修复完整保留。
-- **rc.1 / rc.2 平台适配**：`engines.dsh` 与 peer 依赖保持 `^0.1.5-rc.1`（同时匹配 rc.1 与 rc.2），SDK devDependencies 保持显式声明。
-- **`pnpm-workspace.yaml`**：见上，以 fork 写法为准。
-
-#### 修复（fork 侧，上游遗留）
-- **`tests/login-import.test.ts` 的 Windows 路径断言在非 Windows 上必红**：上游新增的该用例把 `profilesFromLocalState(json, "C:\\UD")` 的期望值硬编码为 `C:\\UD\\Default`，而该函数用 `node:path` 的 `join()` 拼接，POSIX 下返回 `C:\\UD/Default`。**已确认 pristine 上游 `master` 在同一台 macOS 上以完全相同的方式失败**（上游仓库无 CI，故未被发现）。改为用 `join(tmpdir(), "ud")` 构造原生路径、并用 `join()` 表达期望值：语义不变且跨平台成立。
-
-#### 验证
-- `pnpm typecheck`：**通过** —— `tsc -p tsconfig.json && tsc -p tsconfig.client.json`（host + client 两个 program），exit 0。
-- `pnpm test`：**通过** —— 19 个测试文件（18 passed / 1 skipped）；**123 passed / 5 skipped / 共 128 项**。跳过者为 `tests/login-import-e2e.test.ts`（需要真实 Chrome 的端到端用例，环境门控）。
-- `pnpm build`：**通过** —— `tsdown` 生成 `lib/index.js`（157.9 kB）、`lib/client.js`（144.9 kB）+ map、`bin/ego-cast-worker.mjs`（180.4 kB）+ map。
-- `pnpm install`：pnpm 12.4.2；`@deepseek-ai/*` 解析到 **0.1.5-rc.2**，印证 `^0.1.5-rc.1` 范围同时覆盖 rc.1 / rc.2。
-- **尚未在真实 DSH 宿主上做安装 / 工具调用验收**（与 0.8.6 / 0.8.7 同样的诚实标注）；本次只完成类型、单测与构建三门。
-
-#### 版本号
-- `0.8.7` → **`0.9.0`**：本次并入的是**新增功能**（登录态导入、空闲回收、观察窗弹出真实窗口、观察窗英文 i18n），按 SemVer 属向后兼容的功能新增，取 MINOR 位；同时高于上游 `0.8.5` 与本 fork 的 `0.8.7`，消除两条版本线的歧义。
-
-### [0.8.7] - 2026-09-19 — DSH 0.1.5-rc.2 验证
-
-#### 变更
-- **依赖解析刷新到 0.1.5-rc.2**：在 0.1.5-rc.2 的实际 SDK 类型下重跑 `pnpm typecheck`（host + client）、全量 vitest（15 个文件 / 91 项全绿）与 `tsdown` 构建并重打 tarball。源码无需改动——本插件使用的 API 面没有破坏性变更。
-- `package.json` 的 `engines.dsh`、6 个 peerDependencies 与 devDependencies 声明**保持 `^0.1.5-rc.1` 不变**：semver 预发布匹配只在 `[major,minor,patch]` 相同时生效，`^0.1.5-rc.1` 已同时匹配 `0.1.5-rc.1` 与 `0.1.5-rc.2`（上一轮从 `>=0.1.2-rc.1` 收紧正是因为三元组不同）。保持该范围让本版本在 rc.1 宿主上同样可装，插件可先于 harness 升级部署。
-- README「已知限制」补记 fork 与上游的关系：上游 `Fisfzy/dsh-ego-browser` 已到 v0.8.5，本 fork 落后 35 个提交且未合并。
-
-### [0.8.6] - 2026-09-11 — DSH 0.1.5-rc.1 兼容 + Windows 编码探测修复
-
-#### 变更
-- **DSH 0.1.5-rc.1 兼容声明**：`dsh.engines.dsh` 与 6 个 peerDependencies（`dsh-client-locale` / `dsh-client-store` / `dsh-client-ui-settings-plugins` / `dsh-client-ui-slots` / `dsh-settings` / `dsh-tools`）从 `>=0.1.2-rc.1` 改为 `^0.1.5-rc.1`；devDependencies 的 `dsh-settings` / `dsh-tools` / `dsh-llm` / `dsh-scope` 同步改为 `^0.1.5-rc.1`。semver 预发布规则下 `>=0.1.2-rc.1` 与 `^0.1.2-rc.1` 都不匹配 `0.1.5-rc.1`，必须显式收紧到 `^0.1.5-rc.1`（同时覆盖 rc.1/rc.2）。
-- 以 0.1.5-rc.1 实际类型重跑 `pnpm typecheck`（host + client 两个 program）、全量 vitest、`tsdown` 构建并重打 tarball。0.1.5 对本插件使用的 API 面（`ctx.settings.register` + scope `watch`、`ctx.slots.inject/register`、`ctx.locale.register`、client 侧 `createSnapshotStore`、`ctx.subprocess`、`webServer`）没有破坏性变更，源码无需其他改动。
-- `pnpm-workspace.yaml` 记录 `minimumReleaseAgeExclude`（pnpm 11 的 24h 新版本冷却豁免），保证 0.1.5-rc.1 系列可复现安装。
-
-#### 修复
-- **Windows gfxcapture 探测在注入 platform 下走错分支**（`src/worker/capture-ffmpeg.ts`）：`selectEncoder` 已接受注入的 `platform`，但候选表用了 `process.platform === 'darwin'` 而非 `platform === 'darwin'`，且调用 `buildCaptureInput` 时未透传 `platform`（该函数默认回落到真实 `process.platform`）。在 Windows 上两者恰好同值所以生产路径无感，但在非 Windows 机器上跑 Windows 用例时，探测命令变成 avfoundation/x11grab 输入、不含 `gfxcapture=hwnd=<hwnd>`，`tests/capture-ffmpeg.test.ts` 的 Media Foundation 用例必然失败。现两处统一使用注入的 `platform`，该用例在任何平台都能反映真实行为（此前 0.8.4 记录为“macOS 环境相关既有失败”）。
-
-### [0.8.4] - 2026-09-08 — fork 首版：rc.1 settings SDK 验证锁定
-
-#### 变更
-- fork 自 Fisfzy/dsh-ego-browser main（0.8.3），代码逻辑与上游 0.8.3 一致——上游 0.8.3 已完成 `@deepseek-ai/dsh-settings` 0.1.2-rc.1 适配（`ctx.settings.register` + scope `watch`，无 `settingsNamespace`/`installSettingsSection` 残留）。
-- devDependencies 显式锁定 SDK 类型与运行时图：`@deepseek-ai/dsh-settings`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/cordis`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-scope` 均为 `^0.1.2-rc.1`（仓库 `.npmrc` 关闭 auto-install-peers，此前类型检查依赖外部环境）。
-- 以 dsh-settings 0.1.2-rc.1 实际类型完成 `pnpm typecheck`（host + client 两个 program）与全量 vitest；`tests/capture-ffmpeg.test.ts` 的 Windows Media Foundation 用例在本机（macOS）失败，pristine 上游 main 同样失败，属环境相关既有问题，与本次改动无关。
-- 重新构建 lib/、bin/ 产物并重打 tarball（npm pack，`!**/*.map` 排除映射文件）。
-
----
-
-#### 上游 `Fisfzy/ego-browser` 条目（版本号与本 fork 线独立，2026-09-19 随 v0.9.0 合并并入）
