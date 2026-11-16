@@ -2,6 +2,12 @@
 
 所有对用户可见的变更集中在各版本号下。格式遵循 [Keep a Changelog](https://keepachangelog.com/)，版本语义遵循 [SemVer](http://semver.org/)。
 
+## [0.13.0-fix1] - 2026-11-16 — 吸收上游 v0.13.0（含 v0.9.15）
+
+- 吸收上游 v0.9.15（Windows 有头模式不再隐式置顶 #99、观察窗反代子路径 #100、移动端画面比例 #101、`ego_screenshot` deliver 显式 opt-in #102、新 space 不落 about:blank #103、原生弹窗默认 dismiss #104）与 v0.13.0（`ego_replay` 轨迹回放、观察窗幽灵光标、快照代次；跳过 0.10–0.12）。
+- 保留上游尚未覆盖的侧栏 ghost-drag 守卫与 capture-ffmpeg 探测修复（`platform` 传入 `buildCaptureInput`），及对应回归测试。
+- 重新构建 lib/bin，使用 npm pack 并检查 wrapper 执行位；节点验收单独记录。
+
 ## [0.13.0] - 2026-11-15 — 回放与观察窗幽灵光标
 
 ### 新增
