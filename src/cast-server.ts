@@ -13,6 +13,7 @@
  * "no live browser right now" instead of erroring.
  */
 import { request, type ClientRequest, type IncomingMessage, type ServerResponse } from 'node:http'
+import { registerAuthenticatedRoute } from './route-auth.ts'
 import type { EgoContext, RegisterRouteOptions, ResolvedConfig, WebServerLike } from './types.ts'
 import type { SettingsBridge } from './settings.ts'
 import type { FfmpegInstallationManager } from './ffmpeg-installation.ts'
@@ -25,7 +26,8 @@ import {
   stopLoginExtensionBridge,
 } from './login-extension.ts'
 
-import { captureConfig, isProcessAlive, knownWorkerState, makeEnsureWorker, proxyFrom, proxyPost, type EnsureWorker } from './worker-client.ts'
+import { captureConfig, isProcessAlive, knownWorkerState, makeEnsureWorker, proxyFrom, proxyPost, readBrowserState, type EnsureWorker } from './worker-client.ts'
+import type { EgoHostStatus, EgoRemoteSurface, EgoWatchLease } from './remote.ts'
 export { proxyPost } from './worker-client.ts'
 
 type PushConfig = (cfg: ResolvedConfig) => Promise<void>
@@ -39,11 +41,10 @@ export const EGO_RAISE_ROUTE = '/api/ego/raise'
 export const EGO_LOGIN_IMPORT_ROUTE = '/api/ego/login-import'
 export const EGO_INPUT_ROUTE = '/api/ego/input'
 export const EGO_NAVIGATE_ROUTE = '/api/ego/navigate'
+export const EGO_OPEN_WINDOW_ROUTE = '/api/ego/open-window'
+export const EGO_WATCH_FALLBACK_ROUTE = '/api/ego/watch-fallback'
+export const EGO_HISTORY_ROUTE = '/api/ego/history'
 export const EGO_WINDOW_SIZE_ROUTE = '/api/ego/window-size'
-export const EGO_WATCH_START_ROUTE = '/api/ego/watch/start'
-export const EGO_WATCH_SWITCH_ROUTE = '/api/ego/watch/switch'
-export const EGO_WATCH_STOP_ROUTE = '/api/ego/watch/stop'
-export const EGO_WATCH_STATUS_ROUTE = '/api/ego/watch/status'
 export const EGO_VIDEO_ROUTE = '/api/ego/video'
 export const EGO_VIDEO_STATUS_ROUTE = '/api/ego/video/status'
 
@@ -389,7 +390,8 @@ export function initCastServer(
   openAgentWindow: () => Promise<{ ok: boolean; error?: string }> = async () => ({ ok: false, error: 'raise not supported by this host build' }),
   loginImport: (opts: LoginImportOptions) => Promise<LoginImportReport> = async () => ({ ok: false, error: 'login import not supported by this host build' }),
   getExecutorStatus: () => Record<string, unknown> = () => ({}),
-): void {
+  openPanelWindow: (url: string) => Promise<{ ok: boolean; targetId?: string; error?: string }> = async () => ({ ok: false, error: 'new window not supported by this host build' }),
+): EgoRemoteSurface | undefined {
   const ensureWorker = makeEnsureWorker(ctx, cfg, ffmpegManager)
   const pushConfig = makePushConfig(ensureWorker, ffmpegManager)
   // The web shell exposes `webServer` — the only HTTP host surface the plugin
@@ -404,34 +406,15 @@ export function initCastServer(
   // ── trust fence for /api/ego/* ────────────────────────────────────────────
   // Exact-path routes match BEFORE the host's `/api` prefix trust-fence route,
   // so every handler below would otherwise answer unauthenticated requests.
-  // The host issues a `dsh-auth-<processKey>` cookie that is HttpOnly AND
-  // SameSite=Strict: a cross-site page (CSRF driver-by) never carries it, so
-  // requiring its mere presence closes the remote surface. A local process can
-  // still forge the header, but that is the same threat tier as the host's own
-  // token fence (a local process can read the process token too).
-  const isTrustedRequest = (req: IncomingMessage): boolean =>
-    /(?:^|;\s*)dsh-auth-[^=]+=/.test(String(req.headers.cookie ?? ''))
-  const guardHandler = (handler: NonNullable<RegisterRouteOptions['handler']>) =>
-    async (req: unknown, resRaw: unknown) => {
-      const res = resRaw as ServerResponse
-      if (!isTrustedRequest(req as IncomingMessage)) {
-        res.statusCode = 401
-        res.setHeader('Content-Type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"unauthorized"}')
-        return
-      }
-      return handler(req, res)
-    }
-  // Scope the guard to THIS plugin's registrations only: never patch the host
-  // webServer singleton in place — other plugins' routes registered through the
-  // same service instance must keep their own (unguarded) semantics.
-  const rawRegister = rawServer.register.bind(rawServer) as (opts: RegisterRouteOptions) => () => void
-  const server = Object.assign(Object.create(Object.getPrototypeOf(rawServer)), rawServer, {
-    register: (opts: RegisterRouteOptions) => rawRegister({
-      ...opts,
-      handler: opts.handler ? guardHandler(opts.handler) : opts.handler,
-    }),
-  })
+  // Two host generations are supported by registerAuthenticatedRoute():
+  //  - newer hosts authorize the route themselves (`auth: 'required'`) and call
+  //    the handler with an admitted peer — Desktop carries no web cookie there;
+  //  - legacy hosts have no route auth, so we require the `dsh-auth-*` cookie
+  //    (HttpOnly + SameSite=Strict) ourselves.
+  const server = {
+    register: (opts: RegisterRouteOptions): (() => void) =>
+      registerAuthenticatedRoute(rawServer, opts, (res) => sendJson(res, 401, { ok: false, error: 'unauthorized' })),
+  }
 
   // ── frame-relay switch (settings: disableFrameRelay) ──────────────────────
   // When the relay is off the plugin must not spawn the ego-cast worker, must
@@ -486,6 +469,11 @@ export function initCastServer(
       // Keep the tab-list shape (and the auto-open counter) in the refusal so
       // the client's baseline probe still works while the relay is off.
       if (relayDisabled()) return refuseFrameRelay(res, { spaces: [], toolCallCount })
+      const workerState = await knownWorkerState()
+      const hasLiveWorker = workerState.pid !== null && isProcessAlive(workerState.pid)
+      if (!hasLiveWorker && !(await readBrowserState()).running) {
+        return sendJson(res, 200, { ok: false, spaces: [], toolCallCount, reason: 'no live agent browser', frameRelay: true })
+      }
       const port = await ensureWorker()
       if (port === null) {
         return sendJson(res, 200, { ok: false, spaces: [], toolCallCount, reason: 'no live agent browser', frameRelay: true })
@@ -556,6 +544,65 @@ export function initCastServer(
       const result = await proxyPost(port, '/api/navigate', body)
       if (!result) return sendJson(res, 502, { ok: false, error: 'navigate worker unavailable' })
       return sendJson(res, result.status, result.body)
+    },
+  })
+
+  // POST /api/ego/history — panel back/forward and the current history state.
+  const disposeHistory = server.register({
+    kind: 'exact',
+    path: EGO_HISTORY_ROUTE,
+    handler: async (reqRaw: unknown, resRaw: unknown) => {
+      const req = reqRaw as IncomingMessage
+      const res = resRaw as ServerResponse
+      if (relayDisabled()) return refuseFrameRelay(res, { error: FRAME_RELAY_DISABLED })
+      const port = await ensureWorker()
+      if (port === null) return sendJson(res, 400, { ok: false, error: 'no live agent browser' })
+      const body = await readJsonBody(req).catch(() => ({}) as Record<string, unknown>)
+      const result = await proxyPost(port, '/api/history', body)
+      if (!result) return sendJson(res, 502, { ok: false, error: 'history worker unavailable' })
+      return sendJson(res, result.status, result.body)
+    },
+  })
+
+  // POST /api/ego/open-window — the `+` button next to the tab strip. This is
+  // a user-initiated action, so unlike model tools it may raise a real Chrome
+  // window; the host builds it inside the selected task space.
+  const disposeOpenWindow = server.register({
+    kind: 'exact',
+    path: EGO_OPEN_WINDOW_ROUTE,
+    handler: async (reqRaw: unknown, resRaw: unknown) => {
+      const req = reqRaw as IncomingMessage
+      const res = resRaw as ServerResponse
+      if (relayDisabled()) return refuseFrameRelay(res, { error: FRAME_RELAY_DISABLED })
+      const body = await readJsonBody(req).catch(() => ({}) as Record<string, unknown>)
+      const url = typeof body.url === 'string' ? body.url.trim() : ''
+      const result = await openPanelWindow(url === '' ? 'about:blank' : url)
+      return sendJson(res, result.ok ? 200 : 400, result)
+    },
+  })
+
+  // POST /api/ego/watch-fallback — compatibility path for hosts where the
+  // plugin's Typert Remote service is not dispatched. The panel still uses
+  // `egoBrowser/watch` first; only a null/failed Remote result falls back here.
+  // This is a lease transition, not a polling loop.
+  const disposeWatchFallback = server.register({
+    kind: 'exact',
+    path: EGO_WATCH_FALLBACK_ROUTE,
+    handler: async (reqRaw: unknown, resRaw: unknown) => {
+      const req = reqRaw as IncomingMessage
+      const res = resRaw as ServerResponse
+      if (relayDisabled()) return refuseFrameRelay(res, { error: FRAME_RELAY_DISABLED })
+      const port = await ensureWorker()
+      if (port === null) return sendJson(res, 409, { ok: false, error: 'worker not ready' })
+      const body = await readJsonBody(req).catch(() => ({}) as Record<string, unknown>)
+      const action = body.action
+      if (action !== 'start' && action !== 'switch' && action !== 'stop') {
+        return sendJson(res, 400, { ok: false, error: 'action must be start, switch or stop' })
+      }
+      const result = await proxyPost(port, `/api/watch/${action}`, body, action === 'stop' ? 4000 : 30000)
+      return result
+        ? sendJson(res, result.status, result.body)
+        : sendJson(res, 502, { ok: false, error: 'worker request failed' })
     },
   })
 
@@ -692,37 +739,6 @@ export function initCastServer(
     },
   })
 
-  const watchRoutes: (() => void)[] = [
-    [EGO_WATCH_START_ROUTE, '/api/watch/start'],
-    [EGO_WATCH_SWITCH_ROUTE, '/api/watch/switch'],
-    [EGO_WATCH_STOP_ROUTE, '/api/watch/stop'],
-  ].map(([path, workerPath]) => server.register!({
-    kind: 'exact', path,
-    handler: async (reqRaw: unknown, resRaw: unknown) => {
-      const req = reqRaw as IncomingMessage
-      const res = resRaw as ServerResponse
-      if (relayDisabled()) return refuseFrameRelay(res, { error: FRAME_RELAY_DISABLED, state: 'disabled' })
-      const port = await ensureWorker()
-      if (port === null) return sendJson(res, 409, { ok: false, error: 'worker not ready' })
-      const timeoutMs = workerPath === '/api/watch/start' || workerPath === '/api/watch/switch' ? 30000 : 4000
-      const result = await proxyPost(port, workerPath, await readJsonBody(req).catch(() => ({})), timeoutMs)
-      return result
-        ? sendJson(res, result.status, result.body)
-        : sendJson(res, 502, { ok: false, error: 'worker request failed' })
-    },
-  }))
-  const disposeWatchStatus = server.register({
-    kind: 'exact', path: EGO_WATCH_STATUS_ROUTE,
-    handler: async (_req: unknown, resRaw: unknown) => {
-      const res = resRaw as ServerResponse
-      // The client calls this right before opening the SSE stream; the
-      // `frameRelay: false` flag is what makes it skip the connection entirely.
-      if (relayDisabled()) return refuseFrameRelay(res, { error: FRAME_RELAY_DISABLED, state: 'disabled' })
-      const port = await ensureWorker()
-      const result = port === null ? null : await proxyFrom(port, '/api/watch/status')
-      return sendJson(res, 200, { ...(result || { ok: false, state: 'idle', reason: 'worker not ready' }), frameRelay: true })
-    },
-  })
   const disposeVideoStatus = server.register({
     kind: 'exact', path: EGO_VIDEO_STATUS_ROUTE,
     handler: async (_req: unknown, resRaw: unknown) => {
@@ -746,30 +762,12 @@ export function initCastServer(
     },
   })
 
-  // GET /api/ego/executor — resident // one-shot executor diagnostics (#73).
-  // Host-level state only (no worker), so it works even before the browser is up.
-  const disposeExecutor = server.register({
-    kind: 'exact', path: '/api/ego/executor',
-    handler: async (_req: unknown, resRaw: unknown) => {
-      const res = resRaw as ServerResponse
-      let status: Record<string, unknown> = {}
-      try { status = getExecutorStatus() } catch { /* ignore */ }
-      return sendJson(res, 200, { ok: true, ...status })
-    },
-  })
-
-  // #69 v2 — one-click login-state bridge for the panel: pairing code, health
-  // and job status. The extension itself talks to the loopback server in
-  // login-extension.ts; these routes are for the in-panel UI.
+  // #69 v2 — one-click login-state bridge for the panel: pairing code and job
+  // status. The extension itself talks to the loopback server in
+  // login-extension.ts; these routes are for the in-panel UI. The bridge's
+  // HEALTH snapshot is not polled any more: it rides along on the Remote
+  // `egoBrowser/status` snapshot (src/remote.ts).
   const disposeLoginBridge = [
-    server.register({
-      kind: 'exact', path: '/api/ego/login-extension/health',
-      handler: async (_req: unknown, resRaw: unknown) => {
-        const res = resRaw as ServerResponse
-        try { return sendJson(res, 200, await getLoginExtensionHealth()) }
-        catch (err) { return sendJson(res, 500, { ok: false, error: String((err as Error)?.message || err) }) }
-      },
-    }),
     server.register({
       kind: 'exact', path: '/api/ego/login-extension/pair-code',
       handler: async (_req: unknown, resRaw: unknown) => {
@@ -810,13 +808,61 @@ export function initCastServer(
     }),
   ]
 
+  // ── Remote control plane (src/remote.ts) ──────────────────────────────────
+  // The panel reads its host state through the host's own RPC dispatch
+  // (`connection.rpc.call('/api', 'egoBrowser/status' | 'egoBrowser/watch')`)
+  // instead of polling plugin-owned HTTP routes: one snapshot on mount and on
+  // pushed events, plus one call per lease transition. Returning the surface
+  // lets index.ts publish it from the plugin's own Context (a Service created
+  // inside this webServer child fiber would not be reachable from the gateway).
+  const surface: EgoRemoteSurface = {
+    async status(): Promise<EgoHostStatus> {
+      // Executor diagnostics are host-only, so they survive "no browser yet".
+      let executor: Record<string, unknown> = {}
+      try { executor = getExecutorStatus() } catch { /* diagnostics are optional */ }
+      let login: Record<string, unknown>
+      try { login = { ...(await getLoginExtensionHealth()) } }
+      catch (err) { login = { ok: false, paired: false, lastSeenAt: 0, error: String((err as Error)?.message || err) } }
+      let watch: Record<string, unknown>
+      if (relayDisabled()) {
+        watch = { ok: false, state: 'disabled', reason: FRAME_RELAY_DISABLED, frameRelay: false }
+      } else {
+        const port = await ensureWorker()
+        const live = port === null ? null : await proxyFrom(port, '/api/watch/status')
+        watch = { ...(live || { ok: false, state: 'idle', reason: 'worker not ready' }), frameRelay: true }
+      }
+      return { relay: !relayDisabled(), executor, watch, login }
+    },
+    async watch(lease: EgoWatchLease): Promise<Record<string, unknown>> {
+      if (relayDisabled()) {
+        return { ok: false, state: 'disabled', reason: FRAME_RELAY_DISABLED, error: FRAME_RELAY_DISABLED, frameRelay: false }
+      }
+      const port = await ensureWorker()
+      if (port === null) return { ok: false, error: 'worker not ready' }
+      const workerPath = lease.action === 'start' ? '/api/watch/start'
+        : lease.action === 'switch' ? '/api/watch/switch' : '/api/watch/stop'
+      // A release must never block the worker's teardown path.
+      const timeoutMs = lease.action === 'stop' ? 4000 : 30000
+      const body = {
+        ...(lease.clientId === undefined ? {} : { clientId: lease.clientId }),
+        ...(lease.targetId === undefined ? {} : { targetId: lease.targetId }),
+        ...(lease.maxWidth === undefined ? {} : { maxWidth: lease.maxWidth }),
+        ...(lease.activate === true ? { activate: true } : {}),
+      }
+      const result = await proxyPost(port, workerPath, body, timeoutMs)
+      return result ? { ...(result.body as Record<string, unknown>) } : { ok: false, error: 'worker request failed' }
+    },
+  }
+
   ctx.effect?.(() => () => {
     try { disposeSpaces() } catch { /* ignore */ }
     try { disposeStream() } catch { /* ignore */ }
     try { disposeInput() } catch { /* ignore */ }
     try { disposeNavigate() } catch { /* ignore */ }
+    try { disposeHistory() } catch { /* ignore */ }
+    try { disposeOpenWindow() } catch { /* ignore */ }
+    try { disposeWatchFallback() } catch { /* ignore */ }
     try { disposeWindowSize() } catch { /* ignore */ }
-    try { disposeExecutor() } catch { /* ignore */ }
     try { disposeLoginBridge.forEach((dispose) => dispose()) } catch { /* ignore */ }
     try { stopLoginExtensionBridge() } catch { /* ignore */ }
     try { disposeClose() } catch { /* ignore */ }
@@ -824,9 +870,9 @@ export function initCastServer(
     try { disposeRaise() } catch { /* ignore */ }
     try { disposeLoginImport() } catch { /* ignore */ }
     try { disposeHealth() } catch { /* ignore */ }
-    for (const dispose of watchRoutes) try { dispose() } catch { /* ignore */ }
-    try { disposeWatchStatus() } catch { /* ignore */ }
     try { disposeVideoStatus() } catch { /* ignore */ }
     try { disposeVideo() } catch { /* ignore */ }
   })
+
+  return surface
 }

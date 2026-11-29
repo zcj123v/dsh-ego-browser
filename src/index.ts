@@ -114,6 +114,33 @@ const snapshotCache = new SnapshotCache(32)
  */
 const replayToolSpecs = new Map<string, EgoToolOptions>()
 /**
+ * Compact `toolProfile=lite` surface. Kept deliberately small: browsing,
+ * observation, core input, waits/verification and the script escape hatch.
+ * Everything else stays available by switching the profile back to `full`.
+ */
+export const LITE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'ego_status',
+  'ego_help',
+  'ego_doctor',
+  'ego_navigate',
+  'ego_page_info',
+  'ego_snapshot',
+  'ego_read_element',
+  'ego_click',
+  'ego_fill',
+  'ego_key',
+  'ego_scroll',
+  'ego_verify',
+  'ego_wait',
+  'ego_wait_for_human',
+  'ego_tabs',
+  'ego_space_open',
+  'ego_space_close',
+  'ego_script',
+  'ego_replay',
+  'ego_screenshot',
+])
+/**
  * Ref-based actions that may opt into the snapshot generation guard. Passing
  * no snapshotId preserves the historical behavior for old callers.
  */
@@ -617,6 +644,13 @@ export function resolveEgoEnv(cfg: Partial<ResolvedConfig>, { platform = process
   if (env.EGO_ISOLATE_SPACES === undefined && cfg?.isolateSpaces !== undefined) {
     env.EGO_ISOLATE_SPACES = cfg.isolateSpaces ? '1' : '0'
   }
+  // The agent profile is not the user's daily browser: Chrome's native save-
+  // password bubble is outside CDP and can pause the page/screencast. Disable
+  // the password manager by default; a user-set env var (for example "0") keeps
+  // the previous behavior for power users.
+  if (env.EGO_LINUX_DISABLE_PASSWORD_MANAGER === undefined) {
+    env.EGO_LINUX_DISABLE_PASSWORD_MANAGER = '1'
+  }
   return env
 }
 function describeStderr(stderr: string): string {
@@ -739,8 +773,38 @@ async function openAgentWindow(ctx: EgoContext, cfg: EgoRuntimeConfig): Promise<
   }
 }
 
+/** Open a new real Chrome window for the watch panel's `+` button. */
+async function openPanelWindow(
+  ctx: EgoContext,
+  cfg: EgoRuntimeConfig,
+  url: string,
+): Promise<{ ok: boolean; targetId?: string; error?: string }> {
+  const wanted = url.trim() === '' ? 'about:blank' : url.trim()
+  if (!/^(https?:\/\/|about:blank$)/i.test(wanted)) {
+    return { ok: false, error: 'only http(s) URLs and about:blank are allowed' }
+  }
+  try {
+    const result = await runWithStaleSpaceRetry(ctx, cfg, {}, () =>
+      `${useSpace(str(cfg.defaultSpace, DEFAULT_SPACE))}` +
+      `const __created = await ego.createWindow(${j(wanted)})\n` +
+      `console.log('${SENTINEL}' + JSON.stringify({ ok: true, targetId: __created && __created.targetId ? __created.targetId : null }))\n`,
+    )
+    if (!result.ok) return { ok: false, error: result.error ?? 'createWindow failed' }
+    const payload = result.value as { targetId?: unknown } | null
+    const targetId = payload && typeof payload.targetId === 'string' ? payload.targetId : ''
+    if (targetId === '') return { ok: false, error: 'createWindow returned no targetId' }
+    return { ok: true, targetId }
+  } catch (err) {
+    return { ok: false, error: String((err as Error)?.message || err) }
+  }
+}
+
+/** @internal exposed for the panel route tests */
+export { openPanelWindow }
+
 /** @internal exported for tests */
-export async function runWithStaleSpaceRetry(  ctx: EgoContext,
+export async function runWithStaleSpaceRetry(
+  ctx: EgoContext,
   cfg: EgoRuntimeConfig,
   exec: ExecLike,
   buildScript: () => string,
@@ -805,6 +869,8 @@ interface EgoRuntimeConfig {
   targetTracker: TargetTracker
   /** True = each DSH session gets its own task space. */
   readonly sessionScopedSpaces: boolean
+  /** Registered tool surface: full (default) or lite. */
+  readonly toolProfile: 'full' | 'lite'
   readonly defaultSpace: string | number
   maxOutputBytes: number
   graceMs: number
@@ -1740,6 +1806,78 @@ export const navigateScript = (opts: {
  * Touch with a selector uses the element center and is meant for main-document
  * elements; for iframe content pass viewport x/y coordinates.
  */
+export const scrollScript = (opts: {
+  selector?: string
+  deltaX?: number
+  deltaY?: number
+  space: string | number
+}): string => {
+  const sel = opts.selector ?? ''
+  const hasDelta =
+    typeof opts.deltaX === 'number' || typeof opts.deltaY === 'number'
+  if (sel === '' && !hasDelta) {
+    return `console.log('${SENTINEL}' + JSON.stringify({ ok: false, reason: 'ego_scroll: provide deltaX/deltaY or a selector' }))\n`
+  }
+  const dx = opts.deltaX ?? 0
+  const dy = opts.deltaY ?? 300
+  const action =
+    sel !== ''
+      ? `await page.locator(${j(sel)}).scrollIntoViewIfNeeded()\n`
+      : `await page.mouse.wheel(${num(dx, 0)}, ${num(dy, 300)})\n`
+  // Report the offset before AND after the action, and whether it changed.
+  //
+  // Reading only the post-action offset (the previous behaviour) had two
+  // problems:
+  //
+  //   1. The value could still be the pre-scroll one. `page.mouse.wheel` goes
+  //      through `Input.dispatchMouseEvent`, which resolves once the event is
+  //      dispatched — not once the compositor has applied the scroll. A read
+  //      taken right after could therefore trail the real offset by one call,
+  //      so callers saw scrollY jump only on the *next* invocation.
+  //   2. A no-op was indistinguishable from a scroll. At the scroll limit (or
+  //      when a handler calls preventDefault) nothing moves, yet the tool still
+  //      answered `ok: true` with no signal that the page had not moved.
+  //
+  // So: poll until two consecutive reads agree (bounded), then report
+  // before/after, a `moved` flag and the applied delta. `settled:false` means
+  // the offset was still changing when the poll budget ran out, so the caller
+  // knows the numbers may not be final. `atEnd` is a hint that the page did not
+  // move in the requested direction, which is expected at a scroll boundary.
+  const pollBudgetMs = 400
+  return (
+    `${useSpace(str(opts.space, ''))}${ensureRealTab()}` +
+    `const __s0 = await page.info()\n` +
+    action +
+    `const __deadline = Date.now() + ${pollBudgetMs}\n` +
+    `let __prev = await page.info()\n` +
+    `let __settled = false\n` +
+    `while (Date.now() < __deadline) {\n` +
+    `  await new Promise((r) => setTimeout(r, 50))\n` +
+    `  const __cur = await page.info()\n` +
+    `  if ((__cur.sx ?? null) === (__prev.sx ?? null) && (__cur.sy ?? null) === (__prev.sy ?? null)) {\n` +
+    `    __settled = true\n` +
+    `    __prev = __cur\n` +
+    `    break\n` +
+    `  }\n` +
+    `  __prev = __cur\n` +
+    `}\n` +
+    `const __sx0 = __s0.sx ?? null, __sy0 = __s0.sy ?? null\n` +
+    `const __sx1 = __prev.sx ?? null, __sy1 = __prev.sy ?? null\n` +
+    `const __moved = __sx0 !== __sx1 || __sy0 !== __sy1\n` +
+    `console.log('${SENTINEL}' + JSON.stringify({\n` +
+    `  ok: true,\n` +
+    `  scrollX: __sx1, scrollY: __sy1,\n` +
+    `  before: { scrollX: __sx0, scrollY: __sy0 },\n` +
+    `  after: { scrollX: __sx1, scrollY: __sy1 },\n` +
+    `  moved: __moved,\n` +
+    `  settled: __settled,\n` +
+    `  atEnd: !__moved,\n` +
+    `  deltaX: __sx0 === null || __sx1 === null ? null : __sx1 - __sx0,\n` +
+    `  deltaY: __sy0 === null || __sy1 === null ? null : __sy1 - __sy0,\n` +
+    `}))\n`
+  )
+}
+
 export const clickScript = (opts: {
   selector?: string
   label?: string
@@ -2111,6 +2249,7 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
     'ffmpegEncoder', 'ffmpegPath', 'githubMirror', 'egoCliArgs', 'chromeArgs',
     'castFpsCap', 'screencastQuality', 'screencastMaxWidth', 'backstopIntervalMs',
     'idleTimeoutMin',
+    'toolProfile',
     'disableFrameRelay',
     'tuiAutoOpenPanel',
     'residentExecutor',
@@ -2190,6 +2329,7 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
     get deviceScaleFactor() { return resolveConfig(bridge.source() as RawConfig).deviceScaleFactor },
     get isolateSpaces() { return resolveConfig(bridge.source() as RawConfig).isolateSpaces },
     get sessionScopedSpaces() { return resolveConfig(bridge.source() as RawConfig).sessionScopedSpaces },
+  get toolProfile() { return resolveConfig(bridge.source() as RawConfig).toolProfile },
     get idleTimeoutMin() { return resolveConfig(bridge.source() as RawConfig).idleTimeoutMin },
     // Live getter: cast-server reads this on EVERY /api/ego/* request, so the
     // settings card toggle takes effect without a host restart.
@@ -2236,6 +2376,10 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
     }
   }
   const reg = (tool: ToolHandle): void => {
+    // `toolProfile=lite` is a registration-time subset. Keep it in this one
+    // wrapper so every existing register* function and replay spec remains
+    // unchanged; switching back to full takes effect on the next plugin mount.
+    if (cfg.toolProfile === 'lite' && !LITE_TOOL_NAMES.has(tool.name)) return
     // One wrapper for every ego_* tool: record that this process/session has
     // used the browser (the native rules prompt turns on after this), then add
     // the observation wrapper for the standalone tools that skip the browser
@@ -2283,7 +2427,11 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
   // on hosts without a web server (TUI / headless stay tools-only).
   ctx.inject?.(['webServer'], (wctx) => {
     try {
-      initCastServer(
+      // The watch panel's host control plane (status snapshot + watch lease)
+      // is published over the DSH Remote channel — see src/remote.ts. It is
+      // installed from THIS context, not the webServer child fiber: the host's
+      // typertGateway resolves plugin services from the root it dispatches on.
+      const surface = initCastServer(
         wctx as EgoContext,
         cfg,
         bridge,
@@ -2291,7 +2439,20 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
         () => openAgentWindow(ctx, cfg),
         (opts) => importLoginCookies(opts, { subprocess: ctx.subprocess }),
         () => residentDiagnostics(cfg) as unknown as Record<string, unknown>,
+        (url) => openPanelWindow(ctx, cfg, url),
       )
+      if (surface !== undefined) {
+        // The protocol package is an optional peer: a tools-only/headless
+        // install must load this module without it. Import the Remote adapter
+        // only after webServer activation, and only then resolve the peer.
+        void import('./remote.js')
+          .then(({ installEgoRemote }) => installEgoRemote(ctx as EgoContext, surface))
+          .catch((err) => {
+            ctx.logger?.warn?.(
+              `ego-browser: remote control plane unavailable: ${(err as Error)?.message ?? err}`,
+            )
+          })
+      }
     } catch (err) {
       ctx.logger?.warn?.(
         `ego-browser: cast server init failed: ${(err as Error)?.message ?? err}`,
@@ -3693,24 +3854,13 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
         },
         space: spaceParam,
       },
-      buildScript: (args) => {
-        const hasSelector = str(args.selector, '') !== ''
-        const hasDelta = Number.isFinite(args.deltaX) || Number.isFinite(args.deltaY)
-        if (!hasSelector && !hasDelta)
-          return `console.log('${SENTINEL}' + JSON.stringify({ ok: false, reason: 'ego_scroll: provide deltaX/deltaY or a selector' }))\n`
-        const action = hasSelector
-          ? `await page.locator(${j(str(args.selector, ''))}).scrollIntoViewIfNeeded()\n`
-          : `await page.mouse.wheel(${num(args.deltaX, 0)}, ${num(
-              args.deltaY,
-              300,
-            )})\n`
-        return (
-          `${useSpace(str(args.space, cfg.defaultSpace))}${ensureRealTab()}` +
-          action +
-          `const __p = await page.info()\n` +
-          `console.log('${SENTINEL}' + JSON.stringify({ ok: true, scrollX: __p.sx ?? null, scrollY: __p.sy ?? null }))\n`
-        )
-      },
+      buildScript: (args) =>
+        scrollScript({
+          selector: str(args.selector, ''),
+          deltaX: Number.isFinite(args.deltaX) ? (args.deltaX as number) : undefined,
+          deltaY: Number.isFinite(args.deltaY) ? (args.deltaY as number) : undefined,
+          space: str(args.space, cfg.defaultSpace),
+        }),
     }),
   )
   reg(

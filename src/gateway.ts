@@ -16,6 +16,7 @@
 //                        → { ok: true, value: { config: ResolvedConfig } }
 // Errors carry { ok: false, error: { code, message } }.
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { registerAuthenticatedRoute } from './route-auth.ts'
 import { resolveConfig } from './config.ts'
 import { SETTINGS_NAMESPACE } from './settings.ts'
 import { rewriteGithubUrl } from './ffmpeg-manifest.ts'
@@ -34,10 +35,25 @@ const API_PREFIX = '/ego/api'
 /** Config keys the `set` endpoint accepts (allow-list; unknown keys are dropped). */
 const ALLOWED_KEYS = new Set<string>([
   'isolateSpaces', 'idleTimeoutMin', 'disableFrameRelay',
+  'toolProfile',
   'residentExecutor', 'residentIdleMin',
   'chromePath', 'useMockKeychain', 'captureBackend', 'streamProfile', 'cdpFps', 'cdpQuality',
   'cdpMaxWidth', 'cdpBackstopIntervalMs', 'ffmpegFps', 'ffmpegMaxWidth', 'ffmpegBitrateKbps',
   'ffmpegEncoder', 'ffmpegPath', 'githubMirror', 'egoCliArgs', 'chromeArgs',
+])
+
+/**
+ * Executable/launch settings stay local-config-only. `chromePath`,
+ * `ffmpegPath`, and the extra args can select a program or inject launch
+ * flags; allowing them through the browser-accessible settings gateway turns
+ * a settings write into code execution. They remain readable via `get` (the
+ * GUI needs to display them) but cannot be changed over HTTP.
+ */
+const LOCAL_ONLY_SETTING_KEYS = new Set<string>([
+  'chromePath',
+  'ffmpegPath',
+  'chromeArgs',
+  'egoCliArgs',
 ])
 
 interface EnvelopeOk<T> { ok: true; value: T }
@@ -81,7 +97,7 @@ export function registerEgoBrowserGateway(
   ctx.effect?.(() => {
     const webServer = (ctx as EgoContext).get?.('webServer') as WebServerLike | undefined
     if (!webServer || typeof webServer.register !== 'function') return
-    return webServer.register({
+    return registerAuthenticatedRoute(webServer, {
       kind: 'prefix',
       path: API_PREFIX,
       handler: async (reqRaw: unknown, resRaw: unknown) => {
@@ -143,10 +159,14 @@ export function registerEgoBrowserGateway(
         } catch (error) {
           const e = error as CodedErrorLike
           const message = e instanceof Error ? e.message : String(error)
-          const status = e?.code === 'ffmpeg-unavailable' ? 409 : e?.code === 'ffmpeg-mirror-invalid' ? 400 : 500
+          const status = e?.code === 'ffmpeg-unavailable' ? 409
+            : e?.code === 'local-config-only' ? 403
+              : e?.code === 'ffmpeg-mirror-invalid' ? 400 : 500
           writeJson(res, status, envelopeError(e?.code || 'internal', message))
         }
       },
+    }, (res) => {
+      writeJson(res, 401, envelopeError('unauthorized', 'DSH authentication is required'))
     })
   }, 'ego-browser: /ego/api routes')
 }
@@ -161,6 +181,17 @@ async function handleSet(
   bridge: SettingsBridge,
   ffmpegManager: FfmpegInstallationManager | null,
 ): Promise<SetResult> {
+  const rawPatch = body && typeof body === 'object' ? (body as { patch?: unknown }).patch : undefined
+  const localOnly = rawPatch && typeof rawPatch === 'object'
+    ? Object.keys(rawPatch as Record<string, unknown>).filter((key) => LOCAL_ONLY_SETTING_KEYS.has(key))
+    : []
+  if (localOnly.length > 0) {
+    const error = new Error(
+      `ego-browser: ${localOnly.join(', ')} can only be changed in local profile configuration, not over HTTP`,
+    ) as CodedErrorLike
+    error.code = 'local-config-only'
+    throw error
+  }
   const patch = extractPatch(body)
   if (Object.keys(patch).length === 0) {
     return { config: resolveConfig(bridge.source() as RawConfig), ffmpegStatus: ffmpegManager?.status() || null }

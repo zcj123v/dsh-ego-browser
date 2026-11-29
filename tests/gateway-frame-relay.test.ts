@@ -27,18 +27,22 @@ function makeRes() {
   return Object.assign(res, { body: () => JSON.parse(chunks.join("") || "{}") as Record<string, unknown> });
 }
 
-function makeReq(body: unknown) {
+function makeReq(body: unknown, options: { auth?: boolean; url?: string } = {}) {
   const text = JSON.stringify(body);
   return {
     method: "POST",
-    url: "/ego/api/set",
-    headers: { "content-type": "application/json", host: "127.0.0.1:3080" },
+    url: options.url ?? "/ego/api/set",
+    headers: {
+      "content-type": "application/json",
+      host: "127.0.0.1:3080",
+      ...(options.auth === false ? {} : { cookie: "dsh-auth-test=1" }),
+    },
     async *[Symbol.asyncIterator]() { yield Buffer.from(text, "utf8"); },
   };
 }
 
 /** Mount the gateway over a stubbed settings service + webServer. */
-function mountGateway(initial: Record<string, unknown>) {
+function mountGateway(initial: Record<string, unknown>, routeAuth = false) {
   const cfg: Record<string, unknown> = { ...initial };
   const captured: Record<string, unknown>[] = [];
   let handler: ((req: unknown, res: unknown) => unknown) | undefined;
@@ -59,13 +63,57 @@ function mountGateway(initial: Record<string, unknown>) {
   registerEgoBrowserGateway(ctx as never, bridge as never, null);
   return {
     cfg, captured,
-    async set(patch: Record<string, unknown>) {
+    async set(patch: Record<string, unknown>, options: { auth?: boolean } = {}) {
       const res = makeRes();
-      await handler!(makeReq({ patch }), res);
+      await call(makeReq({ patch }, options), res);
+      return res;
+    },
+    async invoke(method: "get" | "set", body: unknown, options: { auth?: boolean } = {}) {
+      const res = makeRes();
+      await call(makeReq(body, { ...options, url: `/ego/api/${method}` }), res);
       return res;
     },
   };
+  /** Newer hosts dispatch with the admitted peer; legacy hosts do not. */
+  async function call(req: unknown, res: unknown) {
+    const handle = handler as (r: unknown, s: unknown, p?: unknown) => unknown
+    await handle(req, res, routeAuth ? { peerId: "desktop" } : undefined)
+  }
 }
+
+describe("ego-browser settings gateway — auth and local-only keys", () => {
+  it("serves a host-admitted Desktop request without a legacy cookie (#115)", async () => {
+    const g = mountGateway({}, true);
+    expect((await g.invoke("get", {}, { auth: false })).statusCode).toBe(200);
+    expect((await g.set({ idleTimeoutMin: 30 }, { auth: false })).statusCode).toBe(200);
+    expect(g.captured).toEqual([{ idleTimeoutMin: 30 }]);
+  });
+
+  it("rejects unauthenticated get and set requests on legacy hosts", async () => {
+    const g = mountGateway({});
+    const get = await g.invoke("get", {}, { auth: false });
+    expect(get.statusCode).toBe(401);
+    expect((get.body() as { error?: { code?: string } }).error?.code).toBe("unauthorized");
+    const set = await g.set({ idleTimeoutMin: 30 }, { auth: false });
+    expect(set.statusCode).toBe(401);
+    expect(g.captured).toEqual([]);
+  });
+
+  it("rejects executable/launch keys from the HTTP settings surface", async () => {
+    const g = mountGateway({});
+    for (const patch of [
+      { chromePath: "/tmp/evil" },
+      { ffmpegPath: "/tmp/evil" },
+      { chromeArgs: "--load-extension=/tmp/evil" },
+      { egoCliArgs: "--sdk-path=/tmp/evil" },
+    ]) {
+      const res = await g.set(patch);
+      expect(res.statusCode).toBe(403);
+      expect((res.body() as { error?: { code?: string } }).error?.code).toBe("local-config-only");
+    }
+    expect(g.captured).toEqual([]);
+  });
+});
 
 describe("ego-browser settings gateway — disableFrameRelay", () => {
   it("persists the switch through /ego/api/set", async () => {
