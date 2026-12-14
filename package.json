@@ -1,7 +1,7 @@
 {
   "name": "dsh-ego-browser",
-  "version": "0.15.3-fix1",
-  "description": "Agent 浏览器：把浏览器自动化封装为 34 个 ego_* 结构化工具，内置 ego-lite 运行时；右侧栏实时观察窗（实时画面 + 鼠标交互 + 下载捕获 + 人机验证提醒），支持 Chrome 登录态导入与 TUI/无头环境。fork（zcj123v）合并上游并保留 ghost-drag 守卫等最小修复。",
+  "version": "0.17.1-fix1",
+  "description": "Agent 浏览器：把浏览器自动化封装为 37 个 ego_* 结构化工具，内置 ego-lite 运行时；右侧栏实时观察窗（实时画面 + 鼠标交互 + 下载捕获 + 人机验证提醒），支持 Chrome 登录态导入与 TUI/无头环境。fork（zcj123v）合并上游并保留 ghost-drag 守卫等最小修复。",
   "type": "module",
   "main": "./lib/index.js",
   "icon": "./assets/icon.png",
@@ -17,12 +17,16 @@
     "runtime/",
     "extension/",
     "assets/",
+    "ui/",
     "cordis.patch.yml",
     "dsh-plugin.json",
     "SECURITY.md",
     "THIRD_PARTY_NOTICES.md",
     "!**/*.map"
   ],
+  "dsBot": {
+    "ui": "./ui/dsbot.mjs"
+  },
   "dsh": {
     "engines": {
       "dsh": ">=0.1.2-rc.1"
@@ -100,7 +104,8 @@
     "ws": "^8.18.0"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": ">=0.1.2-rc.1"
   },
   "license": "GPL-3.0-only",
   "repository": {
