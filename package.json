@@ -1,7 +1,7 @@
 {
   "name": "dsh-ego-browser",
-  "version": "0.17.1-fix1",
-  "description": "Agent 浏览器：把浏览器自动化封装为 37 个 ego_* 结构化工具，内置 ego-lite 运行时；右侧栏实时观察窗（实时画面 + 鼠标交互 + 下载捕获 + 人机验证提醒），支持 Chrome 登录态导入与 TUI/无头环境。fork（zcj123v）合并上游并保留 ghost-drag 守卫等最小修复。",
+  "version": "0.18.0-fix1",
+  "description": "Agent 浏览器：把浏览器自动化封装为 38 个 ego_* 结构化工具，内置 ego-lite 运行时；右侧栏实时观察窗（实时画面 + 鼠标交互 + 下载捕获 + 人机验证提醒），支持 Chrome 登录态导入与 TUI/无头环境。fork（zcj123v）合并上游并保留 ghost-drag 守卫等最小修复。",
   "type": "module",
   "main": "./lib/index.js",
   "icon": "./assets/icon.png",
@@ -37,8 +37,7 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-settings-plugins"
+        "@deepseek-ai/dsh-client-locale"
       ]
     }
   },
@@ -48,13 +47,12 @@
     "build": "tsdown -c tsdown.config.ts"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "^3.18.3",
+    "@deepseek-ai/schemastery": "~3.20.2-alpha.3",
     "schemastery": "^3.18.0"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-client-locale": ">=0.1.2-rc.1",
     "@deepseek-ai/dsh-client-store": ">=0.1.2-rc.1",
-    "@deepseek-ai/dsh-client-ui-settings-plugins": ">=0.1.2-rc.1",
     "@deepseek-ai/dsh-client-ui-slots": ">=0.1.2-rc.1",
     "@deepseek-ai/dsh-settings": ">=0.1.2-rc.1",
     "@deepseek-ai/dsh-tools": ">=0.1.2-rc.1",
@@ -67,9 +65,6 @@
       "optional": true
     },
     "@deepseek-ai/dsh-client-store": {
-      "optional": true
-    },
-    "@deepseek-ai/dsh-client-ui-settings-plugins": {
       "optional": true
     },
     "@deepseek-ai/dsh-client-ui-slots": {
@@ -92,8 +87,11 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.1",
+    "@deepseek-ai/cordis": "~4.2.2-alpha.3",
+    "@deepseek-ai/dsh-scope": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-settings": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-tools": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-typert-protocol": "0.4.0-alpha.1",
     "@types/node": "^22.20.1",
     "@types/react": "~18.3.31",
     "@types/ws": "^8.5.10",

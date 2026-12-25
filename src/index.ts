@@ -61,7 +61,8 @@ import { registerEgoBrowserGateway } from './gateway.ts'
 import { ResidentProcess, ResidentNotRunningError, type ResidentFrame } from './resident.ts'
 import { getSharedFfmpegInstallationManager } from './ffmpeg-installation.ts'
 import { SENTINEL, j, str, num, bool, readAll, SAFE_FN, parseJsonArg, asStringArray } from './util.ts'
-import type { AttachmentStoreLike, EgoContext, ImageAttachmentRefLike, RawConfig, ResolvedConfig, SubprocessService, ToolExec, WebServerLike } from './types.ts'
+import { redactDshToken, resolveDshWebLoginUrl } from './dsh-web.ts'
+import type { AttachmentStoreLike, EgoContext, ImageAttachmentRefLike, RawConfig, ResolvedConfig, SubprocessService, ToolExec, ToolRegistrar, WebServerLike } from './types.ts'
 
 export const name = 'ego-browser'
 // Platform-aware host services: the web shell exposes `webServer`, other Web
@@ -97,7 +98,7 @@ const DEFAULT_GRACE_MS = 15_000
 const TOOL_TIMEOUT_MS = 120_000
 /** Three-line onboarding shown by ego_status; the full text lives in ego_help. */
 const STATUS_RULES_SUMMARY = [
-  '直接调用即可：已知 selector 可直接 click / fill，需要找结构时才用 ego_snapshot（ref 只对本次快照有效）；不确定标签页时才用 ego_tabs list。',
+  '直接调用即可：已知 selector 可直接 click / fill，需要找结构时才用 ego_snapshot（ref 是 backendNodeId，同一文档内节点存活期间跨快照有效，文档导航后失效）；不确定标签页时才用 ego_tabs list。',
   '每次只做一个会改变页面的动作，之后用 ego_verify 断言预期，或 ego_page_info / ego_read_element 确认效果。',
   'ego_navigate 超时多为“等待被截断”，页面通常已加载：改用 wait:false 或先 ego_page_info 确认，不要原样重试；找不到目标时重新快照再定位。',
 ].join('\n')
@@ -141,13 +142,11 @@ export const LITE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'ego_screenshot',
 ])
 /**
- * Always-on core for `toolProfile=auto` (issue #119): the cheapest browsing
- * loop, so a browser-free session pays ~8 tool definitions instead of ~37.
- * The remaining 29 tools register behind a `when` predicate (see apply())
- * that admits them once the session has touched the browser — the first
- * ego_* call, or an agent browser already running at mount — and stays true
- * for the rest of the session so the resolved tool set never thrashes the
- * prompt cache.
+ * Always-on core for `toolProfile=auto` (issues #119/#144/#148): the cheapest
+ * browsing loop, so a browser-free session pays ~8 tool definitions instead
+ * of ~37. The remaining 30 tools are deferred (see autoDeferred in apply())
+ * and registered into the calling agent's own tool scope on that session's
+ * first ego_* call — once per session, never from mount-time browser state.
  */
 export const AUTO_CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'ego_status',
@@ -1393,14 +1392,40 @@ export const spaceParam = {
 }
 
 /**
- * Optional generation guard for ref-based actions. Passing the snapshotId from
- * ego_snapshot makes a stale ref fail closed instead of clicking whatever now
- * occupies the same ref number. Omit it for backward compatibility.
+ * Optional generation guard for ref-based actions (#141).
+ *
+ * Refs are CDP backendNodeIds and stay valid while the DOM node lives, even
+ * across newer snapshots of the same document. Passing the snapshotId from
+ * ego_snapshot is still checked: an older id is accepted while its target ref
+ * is in the current snapshot, and otherwise fails closed with STALE_REF (naming
+ * the element's new ref when it can be identified unambiguously). Omit it for
+ * backward compatibility.
  */
 export const snapshotIdParam = {
   type: 'string',
   description:
-    'Optional snapshotId returned by ego_snapshot. When provided, the action is rejected with STALE_REF if a newer full snapshot has since replaced that generation. Omit to keep the old behavior.',
+    'Optional snapshotId returned by ego_snapshot. An older snapshotId is accepted while the target ref still exists in the current snapshot (refs are stable backendNodeIds); if the ref is gone the action is rejected with STALE_REF, naming the new ref when it can be matched by locator/role+name. Omit to skip the guard.',
+}
+
+/**
+ * Pull a ref out of an action's selector argument. Mirrors the runtime's
+ * parseRef: `ref=20`, `@20` or a bare `20` all name ref 20. CSS selectors,
+ * xpath=, loc= and text= selectors return undefined (they are not refs).
+ */
+export function refFromSelectorArg(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const match = /^(?:ref=|@)?(\d+)$/.exec(value.trim())
+  return match ? match[1] : undefined
+}
+
+/** The refs a guarded action targets through its selector-like arguments. */
+export function targetRefsFromArgs(args: Record<string, unknown>): string[] {
+  const refs: string[] = []
+  for (const key of ['selector', 'from', 'to'] as const) {
+    const ref = refFromSelectorArg(args[key])
+    if (ref !== undefined && !refs.includes(ref)) refs.push(ref)
+  }
+  return refs
 }
 
 /**
@@ -2413,6 +2438,12 @@ interface EgoToolOptions {
   successHint?: (args: Record<string, unknown>, value: unknown) => string | undefined
   /** Files this call produced, surfaced as session deliverables. */
   deliverFiles?: (args: Record<string, unknown>, value: unknown) => DeliverableFile[]
+  /**
+   * Optional scrubber for a script-failure message (e.g. a secret that was
+   * embedded in a one-off navigation URL). Applied before the message is
+   * classified, returned or written to a trajectory.
+   */
+  redactError?: (message: string) => string
 }
 
 function observeEgoTool<T>(cfg: EgoRuntimeConfig, name: string, args: Record<string, unknown>, run: () => Promise<T> | T): Promise<T> {
@@ -2469,13 +2500,16 @@ function defineEgoTool(ctx: EgoContext, cfg: EgoRuntimeConfig, opts: EgoToolOpti
           const requestedSnapshotId = typeof args.snapshotId === 'string' ? args.snapshotId.trim() : ''
           if (requestedSnapshotId !== '' && SNAPSHOT_GUARDED_ACTIONS.has(opts.name)) {
             const guardKey = `${sessionId ?? '-'}:${str(args.space, cfg.defaultSpace)}:${str(args.scope, 'full_page')}`
-            const currentSnapshotId = snapshotCache.currentId(guardKey)
-            if (currentSnapshotId !== requestedSnapshotId) {
-              return failureValue(
-                opts.name,
-                `stale snapshot: expected ${requestedSnapshotId}, current ${currentSnapshotId ?? 'none'} — call ego_snapshot again`,
-              )
-            }
+            // #141: refs are backendNodeIds and survive newer snapshots while
+            // their DOM node lives. Accept an older snapshotId when the target
+            // ref is still in the current snapshot; otherwise fail closed (and
+            // name the element's new ref when it can be matched safely).
+            const verdict = snapshotCache.checkRefGeneration(
+              guardKey,
+              requestedSnapshotId,
+              targetRefsFromArgs(args),
+            )
+            if (!verdict.ok) return failureValue(opts.name, verdict.message)
           }
           // Stale-space recovery (browser restart wiped the space table) is
           // handled inside runWithStaleSpaceRetry; the cold-start retry is one
@@ -2501,7 +2535,9 @@ function defineEgoTool(ctx: EgoContext, cfg: EgoRuntimeConfig, opts: EgoToolOpti
           // shows code/actionSent/retry/hint so the model can recover instead of
           // blindly replaying a non-idempotent action.
           if (!result.ok) {
-            const failure = failureValue(opts.name, result.error ?? 'ego-browser call failed')
+            const rawError = result.error ?? 'ego-browser call failed'
+            const errorText = typeof opts.redactError === 'function' ? opts.redactError(rawError) : rawError
+            const failure = failureValue(opts.name, errorText)
             recordTrajectory(cfg.trajectory, cfg.recordText, sessionId, {
               tool: opts.name,
               args,
@@ -2694,28 +2730,55 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
       throw error
     }
   }
-  // #119 `toolProfile=auto`: the long tail (29 tools) registers with a `when`
-  // predicate the host re-evaluates before every model step (DSH 0.2.x
-  // `tools.register(definition, { when })`), so the injected surface stays the
-  // 8-tool core until this mount has touched the browser. The flag flips once
-  // — first ego_* call (set in the reg wrapper below), or an agent browser
-  // already running at mount (best-effort async state read) — and never back:
-  // re-arming on every idle turn would thrash the prompt cache. State lives in
-  // this mount's closure, not a module global shared across sessions.
-  let autoToolsActivated = false
-  if (cfg.toolProfile === 'auto') {
-    void readBrowserStateWithFallback()
-      .then((state) => { if (state.running) autoToolsActivated = true })
-      .catch(() => { /* the state read is best-effort; the first call also activates */ })
+  // #119/#144/#148 `toolProfile=auto`: DSH 0.3+ only accepts the definition in
+  // `ctx.tools.register(tool)` — the 0.2.x step-time `when` option is silently
+  // ignored, which used to make auto register the full 38-tool surface. Make
+  // the deferred registration explicit: the 8-tool core registers globally at
+  // mount, and the other 30 register into the CALLING agent's own scope on
+  // this session's first ego_* call. Per-session by construction: a leftover
+  // browser process from another session must not activate the tail (#148),
+  // and nothing is armed at mount. Hosts without agent-scoped tool
+  // registration fall back to one global deferred registration on first use.
+  const autoDeferred: ToolHandle[] = []
+  const autoArmedAgents = new WeakSet<object>()
+  let autoGlobalFallbackArmed = false
+  const armAutoTail = (exec: ToolExec | undefined): void => {
+    if (cfg.toolProfile !== 'auto' || autoDeferred.length === 0) return
+    const agent = (exec as { agent?: unknown } | undefined)?.agent
+    const agentCtx =
+      agent !== null && typeof agent === 'object'
+        ? (agent as { ctx?: { tools?: ToolRegistrar; effect?: (fn: () => unknown) => unknown } }).ctx
+        : undefined
+    if (agent !== null && typeof agent === 'object' && typeof agentCtx?.tools?.register === 'function') {
+      if (autoArmedAgents.has(agent)) return
+      autoArmedAgents.add(agent)
+      for (const tool of autoDeferred) {
+        const dispose = agentCtx.tools.register(tool) as unknown as () => void
+        if (typeof dispose === 'function') {
+          // Unwind with the agent's own scope (and therefore with the plugin).
+          if (typeof agentCtx.effect === 'function') agentCtx.effect(() => dispose)
+          else ctx.effect?.(() => dispose)
+        }
+      }
+      return
+    }
+    // No agent-scoped tools (pre-0.3 host, or a host-initiated call): the
+    // pre-0.3 fallback — register the tail into the root scope once.
+    if (autoGlobalFallbackArmed) return
+    autoGlobalFallbackArmed = true
+    for (const tool of autoDeferred) {
+      const dispose = ctx.tools.register(tool) as unknown as () => void
+      ctx.effect?.(() => dispose)
+    }
   }
   const reg = (tool: ToolHandle): void => {
     // `toolProfile` is a registration-time subset. Keep it in this one wrapper
     // so every existing register* function and replay spec remains unchanged;
     // switching profiles takes effect on the next plugin mount.
     if (cfg.toolProfile === 'lite' && !LITE_TOOL_NAMES.has(tool.name)) return
-    // auto: everything outside the 8-tool core is admitted per-step behind a
-    // `when` predicate (activated as above); the core descriptions carry the
-    // activation hint so the model knows the rest exists.
+    // auto: everything outside the 8-tool core is deferred into armAutoTail;
+    // the core descriptions carry the activation hint so the model knows the
+    // rest exists.
     const autoLazy = cfg.toolProfile === 'auto' && !AUTO_CORE_TOOL_NAMES.has(tool.name)
     if (cfg.toolProfile === 'auto' && !autoLazy) {
       tool.description = `${tool.description}${AUTO_ACTIVATION_NOTE}`
@@ -2727,23 +2790,38 @@ export function apply(ctx: EgoContext, config: RawConfig = {}): void {
     const execute = tool.execute
     tool.execute = (args, exec) => {
       noteEgoToolUse(callingSessionId(exec as ToolExec | undefined))
-      // First ego_* call activates the auto long tail; the next model step's
-      // tool resolution admits the extras. Idempotent, and a no-op for the
-      // full/lite profiles (the flag is never read there).
-      autoToolsActivated = true
+      // First ego_* call arms the deferred long tail for THIS agent/session
+      // only. Idempotent, and a no-op in the full/lite profiles.
+      armAutoTail(exec as ToolExec | undefined)
       return execute(args, exec)
     }
     if (['ego_cli', 'ego_script', 'ego_help', 'ego_doctor'].includes(tool.name)) {
       const noted = tool.execute
       tool.execute = (args, exec) => observeEgoTool(cfg, tool.name, args as Record<string, unknown>, () => noted(args, exec))
     }
-    const dispose = ctx.tools.register(tool, autoLazy ? { when: () => autoToolsActivated } : undefined) as unknown as () => void
+    if (autoLazy) {
+      // Do not call ctx.tools.register for the long tail: it would be visible
+      // to every agent. armAutoTail() registers it in each caller's scope.
+      autoDeferred.push(tool)
+      return
+    }
+    const dispose = ctx.tools.register(tool) as unknown as () => void
     // Cordis lifecycle: unregister the tool when the plugin unmounts.
     ctx.effect?.(() => dispose)
   }
   registerEgoStatus(ctx, cfg, reg)
   registerAuthFlush(ctx, cfg, reg)
   registerLoginImport(ctx, cfg, reg)
+  // DSH Web's own login entry: the host's advertised loopback URL plus the
+  // token-auth plugin's `webserver/entry-url` contribution (see ego_dsh_open).
+  let dshWebHost: unknown
+  ctx.inject?.(['webServer', 'webApp'], (dctx) => {
+    dshWebHost = dctx
+    return () => {
+      if (dshWebHost === dctx) dshWebHost = undefined
+    }
+  })
+  registerDshWebOpen(ctx, cfg, reg, () => dshWebHost)
   registerActionTools(ctx, cfg, reg)
   registerReplayTool(ctx, cfg, reg)
   registerHelpAndDoctor(ctx, cfg, reg)
@@ -2978,7 +3056,7 @@ function registerAuthFlush(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool: T
     defineTool({
       name: 'ego_auth_flush',
       description:
-        'Force all persistent login cookies in the agent browser to be written to the on-disk profile. Call this after login (or before ending a browsing task) so the login survives a later DSH/browser restart — Chrome only flushes cookies to disk on graceful close, this nudges it to persist them now.',
+        'Persist the agent browser login cookies. Chromium only commits its cookie jar to disk on a clean exit, so this reads the jar and then gracefully closes the agent browser (Browser.close); ok:true means the browser has actually exited. The next ego_* call cold-starts a fresh browser on the same profile (watch streams disconnect until then). total = cookies in the jar, flushed = persistent (non-session) cookies expected to survive the restart. No live browser → ok:false; the caller decides whether to continue.',
       parameters: {},
       output: {
         schema: {
@@ -2993,7 +3071,9 @@ function registerAuthFlush(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool: T
         },
         render: renderText,
       },
-      timeoutMs: 10_000,
+      // Graceful Browser.close waits up to 5s in the worker; leave headroom
+      // for the state-file read and the HTTP round trip.
+      timeoutMs: 20_000,
       execute: async (args: Record<string, unknown>) =>
         withEgoLock(() => observeEgoTool(cfg, 'ego_auth_flush', args, async () => {
           try {
@@ -3030,7 +3110,7 @@ function registerAuthFlush(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool: T
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: '{}',
-              signal: AbortSignal.timeout(8000),
+              signal: AbortSignal.timeout(12_000),
             })
             const jbody = await r.json() as { ok?: boolean; total?: number; flushed?: number; error?: string }
             return {
@@ -3230,6 +3310,63 @@ function registerLoginImport(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
     } as unknown as DefineToolOpts),
   )
 }
+/**
+ * `ego_dsh_open` — open this host's own DSH Web UI in the agent browser and
+ * sign it in through the host's loopback launch-token entry.
+ *
+ * The login URL is collected at call time via `webserver/entry-url` (the same
+ * event the official Remote Connection panel reads), used as a one-off
+ * navigation target, and scrubbed from every returned/logged value.
+ */
+function registerDshWebOpen(
+  ctx: EgoContext,
+  cfg: EgoRuntimeConfig,
+  reg: (tool: ToolHandle) => void,
+  getHost: () => unknown,
+): void {
+  let pending: { url: string; token: string } | undefined
+  reg(
+    defineEgoTool(ctx, cfg, {
+      name: 'ego_dsh_open',
+      description:
+        "Open this DSH Host's own Web UI (the local DSH Web app) in the agent browser. When the browser is not signed in to DSH yet, the tool signs it in using the host's local login entry (loopback only) and lands on the DSH Web home page. Use this — not ego_navigate — when you need to inspect or operate DSH Web itself (settings, watch panel, etc). The login token is never returned; the browser keeps the normal DSH session cookie for later calls.",
+      parameters: { space: spaceParam },
+      precheck: () => {
+        pending = undefined
+        const host = getHost()
+        if (!host) {
+          return failureValue(
+            'ego_dsh_open',
+            'ego_dsh_open: expected the host webApp/webServer services — this host has no DSH Web UI',
+          )
+        }
+        const resolved = resolveDshWebLoginUrl(host)
+        if (!resolved.ok) return failureValue('ego_dsh_open', `ego_dsh_open: ${resolved.error}`)
+        pending = { url: resolved.url, token: resolved.token }
+        return undefined
+      },
+      buildScript: (args) =>
+        navigateScript({
+          url: pending ? pending.url : '',
+          reuse: 'origin',
+          wait: true,
+          timeout: 20_000,
+          space: str(args.space, cfg.defaultSpace),
+        }),
+      transformValue: (_args, value) => {
+        const redacted = pending ? redactDshToken(value, pending.token) : value
+        pending = undefined
+        return redacted
+      },
+      redactError: (message) => {
+        const redacted = pending ? redactDshToken(message, pending.token) : message
+        pending = undefined
+        return redacted
+      },
+    }),
+  )
+}
+
 /** The structured action tools that drive `ego-browser nodejs`. */
 function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool: ToolHandle) => void): void {
   const t = (opts: EgoToolOptions): ToolHandle => {
@@ -3324,7 +3461,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
     t({
       name: 'ego_snapshot',
       description:
-        'Read the current page as text: the full-page semantic tree annotated with [ref=N, loc=...] selectors that ego_click / ego_fill can target. Returns snapshotId; refs are only valid for that generation, and ref-based actions may pass it to fail closed with STALE_REF if a newer snapshot replaced them. This is the main observation tool for any browser task. Set diff=true to get only what changed since the previous snapshot in this task space (cheaper after the first observation); diff mode never returns actionable refs, so take a full snapshot before acting. Canvas/WebGL/custom-drawn content has no semantic nodes: use ego_screenshot for it. Elements inside a cross-origin iframe do appear with a ref — click/fill them by ref, because CSS selectors only search the main document.',
+        'Read the current page as text: the full-page semantic tree annotated with [ref=N, loc=...] selectors that ego_click / ego_fill can target. ref=N is the CDP backendNodeId: it stays valid while that DOM node lives in the same document, even across newer snapshots (navigation or a re-rendered node invalidates it). Returns snapshotId; ref-based actions may pass it. An older snapshotId is accepted while the target ref is still in the current snapshot; otherwise the action fails closed with STALE_REF (naming the new ref when it can be matched unambiguously). This is the main observation tool for any browser task. Set diff=true to get only what changed since the previous snapshot in this task space (cheaper after the first observation); diff mode never returns actionable refs, so take a full snapshot before acting. Canvas/WebGL/custom-drawn content has no semantic nodes: use ego_screenshot for it. Elements inside a cross-origin iframe do appear with a ref — click/fill them by ref, because CSS selectors only search the main document.',
       parameters: {
         space: spaceParam,
         scope: {
@@ -3367,16 +3504,21 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
           `let tries = 0\n` +
           `while (!(s.content ?? '') && tries < 3) { await page.waitForTimeout(400); s = ${call}; tries++ }\n` +
           `const text = s.content ?? ''\n` +
+          // #141: ship the structured refs (backendNodeId + role/name + stable
+          // locator) with the text. The host remembers recent generations'
+          // refs so an older snapshotId can be accepted while its target ref
+          // still exists, and a replaced element can be mapped to its new ref.
+          `const refs = Array.isArray(s.refs) ? s.refs.map((r) => ({ backendNodeId: r && r.backendNodeId, role: r && r.role, name: r && r.name, locator: r && r.locator })) : undefined\n` +
           // Distinguish a genuinely empty page from a failed/empty capture:
           // signal ok:false when no content came back after all retries, so
           // callers never mistake a dead capture for a legitimate blank page.
           `console.log('${SENTINEL}' + JSON.stringify(text === ''\n` +
           `  ? { ok: false, text, tries, reason: 'snapshot returned no content after retries (page may be blank, still loading, or the browser dropped)' }\n` +
-          `  : { ok: true, text, tries }))\n`
+          `  : { ok: true, text, tries, refs }))\n`
         )
       },
       transformValue: (args, value, context) => {
-        const payload = value as { ok?: unknown; text?: unknown; tries?: unknown } | null
+        const payload = value as { ok?: unknown; text?: unknown; tries?: unknown; refs?: unknown } | null
         if (payload === null || payload.ok !== true || typeof payload.text !== 'string') return value
         const key = `${context.sessionId ?? '-'}:${String(
           args.space ?? cfg.defaultSpace,
@@ -3420,6 +3562,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
         const observed = snapshotCache.observe(key, payload.text, {
           diff: bool(args.diff, false),
           tries,
+          refs: payload.refs,
         })
         if (observed.text === undefined) return observed
         const slice = sliceSnapshotText(observed.text, { subtreeRef, maxChars })
@@ -3521,7 +3664,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
       name: 'ego_click',
       successHint: () => ACTION_SUCCESS_HINT,
       description:
-        'Click an element in the current page. Target with a CSS selector, an xpath=.../loc=.../ref=N value from the LATEST ego_snapshot, or viewport coordinates. On a timeout or missing target, re-snapshot and rebuild the locator; do not replay the same selector. For elements inside a cross-origin iframe use the snapshot ref (CSS selectors only search the main document). Set touch=true for touch-first H5/mobile pages that ignore mouse clicks; holdMs presses and holds at the same point (no movement, so it never drags). See ego_help discipline.',
+        'Click an element in the current page. Target with a CSS selector, an xpath=.../loc=.../ref=N from an ego_snapshot (refs are backendNodeIds: valid while the DOM node lives, even after a newer snapshot of the same page), or viewport coordinates. On a timeout or missing target, re-snapshot and rebuild the locator; do not replay the same selector. For elements inside a cross-origin iframe use the snapshot ref (CSS selectors only search the main document). Set touch=true for touch-first H5/mobile pages that ignore mouse clicks; holdMs presses and holds at the same point (no movement, so it never drags). See ego_help discipline.',
       parameters: {
         selector: {
           type: 'string',
@@ -3576,7 +3719,7 @@ function registerActionTools(ctx: EgoContext, cfg: EgoRuntimeConfig, reg: (tool:
       name: 'ego_fill',
       successHint: () => ACTION_SUCCESS_HINT,
       description:
-        'Type text into an input field. Target with a CSS selector, xpath=..., loc=..., or ref=N from the LATEST ego_snapshot. On a timeout or missing target, re-snapshot instead of retrying the same selector. For inputs inside a cross-origin iframe use the snapshot ref (CSS selectors only search the main document).',
+        'Type text into an input field. Target with a CSS selector, xpath=..., loc=..., or ref=N from an ego_snapshot (refs are backendNodeIds: valid while the DOM node lives, even after a newer snapshot of the same page). On a timeout or missing target, re-snapshot instead of retrying the same selector. For inputs inside a cross-origin iframe use the snapshot ref (CSS selectors only search the main document).',
       parameters: {
         selector: {
           type: 'string',

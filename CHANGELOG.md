@@ -2,6 +2,68 @@
 
 所有对用户可见的变更集中在各版本号下。格式遵循 [Keep a Changelog](https://keepachangelog.com/)，版本语义遵循 [SemVer](http://semver.org/)。
 
+## [0.18.0-fix1] - 2026-12-25 — 吸收上游 v0.18.0（含 0.17.2–0.18.0）
+
+- 吸收上游 v0.17.2（设置页分类抽屉、`ego_dsh_open` 本机 DSH Web 自动登录）、v0.17.3（`ego_auth_flush` 真正落盘 #139、快照 ref 跨快照保留 #141）、v0.18.0（`toolProfile: auto` 按会话生效 #144/#148、macOS 原生 DPR #143、DS Bot 铺满 #147、删除已移除的 `@deepseek-ai/dsh-client-ui-settings-plugins` 声明 #146、DSH 0.4.0-alpha.1 类型对齐）。
+- **保留 fork 专属修复（逐项核对上游 v0.18.0 源码，均仍缺失）**：
+  - 侧栏 ghost-drag 守卫（`src/client/index.ts` 的 `beginResize` stage `onMove` 在 `ev.buttons === 0` 时走 `onUp` 收尾；上游 v0.18.0 的 `onMove` 仍无 buttons 检查）及 `tests/client-input.test.ts` 回归；
+  - capture-ffmpeg 探测修复（`selectEncoder` darwin 分支改用注入的 `platform`、`buildCaptureInput` 显式传 `platform`；上游 v0.18.0 的 darwin 分支仍用 `process.platform`，`buildCaptureInput` 调用仍不传参）；
+  - `tests/login-import.test.ts` 原生路径修复（上游仍硬编码 `C:\UD`，非 win32 平台 `profilesFromLocalState` 与 node:path join 不匹配会失败）。
+- **被上游覆盖而移除的 fork 项**：无（本轮 fork 专属差异仅上述三处，上游 v0.18.0 仍未实现）。
+- 兼容宿主 DSH 0.3.0-rc.5：主栈（上游 0.4.0-alpha.1 devDependencies）`pnpm typecheck` 通过、`pnpm test` **957 passed / 7 skipped / 0 failed**（96 文件，93 passed / 3 skipped）、`pnpm build` 通过；另在隔离副本把 devDependencies 换成 0.3.0-rc.5（cordis 4.2.1、dsh-scope/dsh-settings/dsh-tools/dsh-typert-protocol 0.3.0-rc.5、schemastery 3.20.1）验证：`@deepseek-ai/dsh-tools@0.3.0-rc.5` 的 `ToolsService.prototype.register.length === 1`、运行库无 `toolProfile` 符号，自建 rc.5 真实 ToolsService 集成测试 3/3 通过（挂载 8 核心、agent scope 首次 ego 调用后 38 个、其它 scope 仍 8、scope dispose 回收）；同栈全量 vitest 956 passed / 7 skipped，唯一失败是 `tests/dsh-0.4-compat.test.ts` 的 0.4 专属 `getRegistration` 断言（rc.5 无该方法，非回归）。
+- 重新构建 lib/bin，使用 `npm pack --pack-destination "$WORK/artifacts/plugins-dist"` 产出 `dsh-ego-browser-0.18.0-fix1.tgz` 并核验 `bin/*.mjs`、`*.sh` 执行位与 sha256。
+
+## [0.18.0] - 2026-12-24 — 适配 DSH 0.4.0-alpha.1；`toolProfile:auto` 按会话生效；macOS 原生 DPR；DS Bot 铺满
+
+### 修复
+- **`toolProfile: auto` 在 DSH 0.3/0.4 上真正生效，并严格按会话隔离（#144 / #148）**：0.3 起 `ctx.tools.register(tool)` 只接受一个参数，0.2.x 的 `{ when }` 谓词被静默忽略，`auto` 实际退化成 `full`（38 个工具全注册）；挂载时「浏览器进程存活就激活」还会被上一会话残留的进程误触发。现在挂载时只全局注册 8 个核心工具；其余 30 个 `ToolHandle` 进入延迟队列，在**本会话**第一次调用任意 `ego_*` 时通过 `exec.agent.ctx.tools.register(...)` 注册进该 agent 的 scope（随 agent scope / 插件卸载回收），其他会话仍只看得到 8 个核心；不再读挂载时的浏览器状态。宿主没有 agent-scoped 注册能力时，退化为首次调用后在 root scope 一次性补注册。`full` / `lite` 行为不变。
+- **macOS 恢复原生 Retina 缩放（#143，@SparklingAstronaut）**：内置 runtime 无条件传 `--force-device-scale-factor=1`，会把 Retina 上的 Chrome UI 钉在 DPR=1 的半分辨率下发糊。现在只在非 darwin 平台传该 flag（Linux/Windows 的 1280 CSS px 视口行为不变），新增跨平台回归测试 `tests/chrome-launch-flags.test.ts`。
+- **删除失效的 `@deepseek-ai/dsh-client-ui-settings-plugins` 声明（#146）**：该包自 0.2.2-rc.3 已从 DSH 移除。`dsh.client.inject` 现在只剩 `@deepseek-ai/dsh-client-locale`，同时删除对应的 `peerDependencies` 与 `peerDependenciesMeta` 两项。0.4 的客户端模块加载器对缺失的 inject 条目本就跳过。
+
+### 新增
+- **DS Bot 桌面端观察窗「铺满 / 还原」（#147）**：`ui/dsbot.mjs` 补齐网页端已有的纵向填充能力——按舞台尺寸（≥240×160，180ms 防抖，2px 容差去重）`POST /api/ego/viewport { targetId, width, height, deviceScaleFactor }`，ResizeObserver 跟随缩放重发；关闭 / 切换页面 / 释放浏览器 / 面板卸载时 `clear:true` 还原页面真实尺寸；铺满时页面列表收起、舞台占满剩余空间；无页面时按钮禁用。
+- **DSH 0.4.0-alpha.1 兼容验证与开发依赖对齐**：类型检查/测试从 0.1.2 的旧 peer 类型升级到 `0.4.0-alpha.1`（`dsh-tools` / `dsh-settings` / `dsh-typert-protocol` / `dsh-scope`）、cordis `~4.2.2-alpha.3`、schemastery `~3.20.2-alpha.3`。新增 `tests/dsh-0.4-compat.test.ts`：用真实的 0.4 `ToolsService` + `NativeToolRegistry` 挂载插件（full / lite / auto），在真实 Cordis 4.2 上验证 Remote 标记与 volatile Config 往返，并用 `createScope` 实证 auto 按 agent scope 隔离；同时固化 `register` 1 参忽略 `when` 的 0.4 行为。0.4.0-alpha.1 已加入 `tests/plugin-compat.test.ts` 的验证主机列表。完整审计见 `docs/dsh-0.4-alpha1-compat.md`。
+- `pnpm-workspace.yaml`：按 pnpm 11.7 的规则，用单条 `||` 精确版本联合给 0.4 alpha 的新发布传递依赖加入 `minimumReleaseAgeExclude`（不关闭 supply-chain 检查）。
+
+### 测试
+- 全量 **955 passed / 8 skipped**（96 个测试文件），`pnpm typecheck` 通过，`pnpm build` 通过（0.4.0-alpha.1 类型）。
+- 重写 `tests/tool-profile-auto.test.ts`：旧 mock 自己实现了宿主并不支持的 `when` 过滤；新测试断言挂载时只有 8 个全局注册、A 会话首次调用后仅 A 的 scope 补齐 38 个、B 仍 8、挂载时浏览器在运行也不预激活、无 agent scope 宿主回退、dispose 全部回收。
+- `tests/dsh-0.4-compat.test.ts` 11 例（真实 0.4 类）；`tests/dsbot-ui.test.ts` 8 例（新增 3 例：fit 尺寸/容差 helper + 铺满开关契约）；`tests/chrome-launch-flags.test.ts` 3 例（darwin 不强制 DPR，linux/win32 仍强制）。
+- `tests/login-extension.test.ts` 改用 OS 分配的空闲 loopback 端口，不再依赖固定端口 53920——Windows 的动态排除端口区间（本次为 53875–53974）会让它 `listen EACCES`。
+
+## [0.17.3] - 2026-12-15 — 修复：登录 Cookie 真正落盘 + 快照 ref 跨快照保留（#139 / #141）
+
+### 修复
+- **`ego_auth_flush` 现在真的把 cookie 落盘（#139）**：旧实现调用了 CDP 里不存在的 `Storage.flushCookies`，还把异常吞掉后返回 `flushed: total`——工具报告成功，但浏览器被强杀或宿主崩溃时，上次周期提交之后的登录 cookie 仍会丢。Chromium 只在干净退出时提交 cookie jar，所以现在先 `Storage.getCookies` 统计 jar，再 `Browser.close` 优雅关闭 agent 浏览器，并等 DevTools socket 实际关闭后才返回 `ok:true`；下一次 `ego_*` 调用照常冷启动新浏览器（沿用现有 resident 冷启动恢复路径）。`total` 是 jar 中的 cookie 数，`flushed` 是其中持久（非 `session`）cookie 数；读 jar 失败或浏览器未在时限内退出时返回 `ok:false` 与真实错误，不再假成功。工具超时 10s → 20s，HTTP 等待 8s → 12s。外部运行时（无内置浏览器/worker）仍返回 `no live browser`，cookie 由它自己管理。
+- **快照 ref 不再每次快照全部失效（#141）**：`ref=N` 是 CDP `backendNodeId`，节点存活期间不变。runtime 的 `RefMap` 现在对同一文档的新快照做增量 upsert（上限 4096，满了淘汰最早插入的 ref；文档 URL 变化、main-frame 导航/重载或 runtime 不返回 URL 时清空）。插件侧 `SnapshotCache` 除当前文本外，还保留最近 24 个被取代代次的 ref 元数据（`backendNodeId` / role+name / 稳定 locator）：动作携带旧 `snapshotId` 时，只要目标 ref 仍在当前快照里就放行；已被重建的 ref 若能用稳定 locator（或退而求其次的唯一 role+name）唯一定位，`STALE_REF` 错误会直接给出新 ref（如 `ref=20 is now ref=59`），重试新 ref 即可；找不到或匹配到多个时报错并提示重新快照。旧 runtime 不返回 refs 时保持原有的严格拒绝行为。
+- **失效 ref 回退到 role+name 时不再猜第一个（#141）**：`DOM.getBoxModel` / `DOM.resolveNode` 命中失效 backendNodeId 后，回退匹配必须唯一；0 个或 >1 个都抛 `STALE_REF`（多个时带匹配数和 `ambiguous`），不会把点击/输入发给同名的另一个元素。运行时只在 `backendNodeId` 真正失效时才回退；仍存活且渲染中的节点不会走 role+name。
+- 工具描述 / `ego_help` / 操作规则同步：ref 是 `backendNodeId`，同一文档内节点存活时跨快照有效，文档导航或节点重建后失效；`snapshotId` 的宽松规则与错误里给新 ref 的约定写入 `snapshotIdParam`、`ego_snapshot`/`ego_click`/`ego_fill` 描述与 STALE_REF 提示。
+
+### 测试
+- 新增 `tests/auth-flush.test.ts`（8 例）：jar 统计（session vs 持久）、读 jar 后 `Browser.close` 且绝不调用 `Storage.flushCookies`、socket 在应答前关闭、先应答后关闭仍等 socket、超时不假成功、CDP 协议错误立即上报、读 jar 失败不关闭浏览器、监听器清理。
+- 新增 `tests/snapshot-refs.test.ts`（20 例）：旧 `snapshotId` + ref 仍在当前代次放行、diff 保持代次、重建节点按 locator 给出新 ref、无 locator 时唯一 role+name、歧义/消失拒绝、未知 id 保持旧错误、双目标动作逐个校验、代次历史有界、坏 refs 载荷与无 refs 的旧 runtime、`set()` 兼容、从 `selector`/`from`/`to` 提取 ref。
+- 新增 `tests/runtime-refmap.test.ts`（6 例，直接驱动 vendored harness + fake CDP）：同文档新快照后 ref 仍可解析、唯一 role+name 重绑到新 backendNodeId、两个同名匹配抛 `STALE_REF` 且不解析点击目标、零匹配抛错、URL 变化清空（`Unknown ref`）、4096 上限淘汰最早的 ref。
+- **真机验证**（真实 vendored runtime + 真实 Chrome headless，隔离的 LOCALAPPDATA/profile）：#139 设 `probe139=ok` 持久 cookie → 启动构建后的 `ego-cast-worker.mjs` → `POST /api/flush` 返回 `{ok:true,total:8,flushed:7}`（43ms）→ 浏览器 PID 已退出、旧 CDP 端口不可达、第二次 flush 返回 409 `no live browser` → 立即重新调用 `ego_*` 冷启动，`document.cookie` 仍含 `probe139=ok`。#141：同一文档两次 `snapshotRaw` 后旧 ref 点击成功（标题变为 `clicked:one`）；节点替换后旧 ref 唯一匹配新节点并点击成功（`clicked:new`）；删掉一个同名按钮再补一个后剩两个匹配，返回 `STALE_REF: ... 2 elements now match role=button name=计; ambiguous`，标题未变；导航到另一页后旧 ref 返回 `Unknown ref`，标题未变。
+
+## [0.17.2] - 2026-12-15 — 设置页分类抽屉 + 本机 DSH Web 自动登录（`ego_dsh_open`）
+
+### 新增
+- **设置页分类抽屉**（「设置 → Agent 浏览器」）：原来平铺的 20 多个选项收进 **6 个分类卡片**（浏览器 / 会话与工具 / 性能与回收 / 观察窗与画质 / 页面视口 / 登录与数据），点卡片从右侧滑出抽屉；Esc、遮罩、× 均可关闭；不改保存语义——仍是一份共享草稿，卡片显示「N 项未保存」，保存一次提交所有 staged 字段。
+- **补齐 8 个此前不在设置页出现的选项**：每会话独立任务空间、操作规则注入、TUI 自动打开面板、轨迹、记录输入原文、视口宽高、设备像素比（`sessionScopedSpaces` / `rulesPrompt` / `tuiAutoOpenPanel` / `trajectory` / `recordText` / `viewportWidth` / `viewportHeight` / `deviceScaleFactor`）。`/ego/api/set` 的白名单同步补齐，否则 HTTP 层会把它们悄悄丢掉；`deviceScaleFactor` 的 0.25 步长改用 `Number()` 解析（之前 `parseInt` 会吞掉小数）。`toolProfile` 的下拉也补上 `auto`。
+- **`ego_dsh_open`**：DSH 0.3 起 Web 界面要登录（启动令牌 / 设备配对），桌面窗口的内存私有凭据不进浏览器 Cookie。宿主插件通过官方 `webserver/entry-url` 事件（与「设置 → 远程连接」的登录链接同一个来源）取到带 token 的本机入口，让 ego 浏览器导航一次完成 DSH 自己的 token 交换，之后用普通会话 Cookie 访问。只对宿主公布的回环地址生效；token 不进工具返回值、失败信息或轨迹（结果与错误均擦除）。普通网站仍用 `ego_navigate`；`full` 档 38 个工具，`lite` 仍是 20 个。
+
+### 其他
+- 新增 `settingsDraftFromConfig()`（load 与保存成功共用一份归一化，`toolProfile: auto` 不再被压成 `full`）；`dirty` 状态新增 `changedKeys` 供分类卡片显示未保存计数；保存后的提示改显示「已保存」而不是「保存」。
+- 补齐 en/zh 字典：`offLabel` / `onLabel` / `savedHint` / `saveFailed`，以及新设置的标签与说明。
+- README：展示图换成观察窗里打开 DSH Web 的新截图（`docs/assets/panel-live-view.png`），加目录，更新工具数 35 → 38 与版本兼容信息，新增「设置页：分类抽屉」与「打开本机 DSH Web」两节。
+
+### 测试
+- 新增 `tests/dsh-web-open.test.ts`（13 例）：loopback 判定、登录入口匹配（同源同路径、唯一 token）、`webserver/entry-url` 事件收集、非回环拒绝、无入口/无服务失败、结果与失败信息的 token 擦除。
+- 新增 `tests/settings-groups.test.ts`（10 例）：31 个配置键恰好各属一个分组且都有字段定义、6 个分组的中英标题齐全、8 个补漏键存在、gateway 白名单与 schema 对齐、抽屉的 dialog / Escape / 遮罩 / dirty 计数 / reduced-motion 契约。
+- `tests/tool-profile-auto.test.ts` 的工具清单 37 → 38（lite 不变）。
+- 全量 **903 passed / 8 skipped**，两份 `tsc --noEmit` exit 0；`tests/external-runtime.test.ts` 的 bundled 探测用例补上 `readBrowserStateWithFallback` 的 mock（此前它读真实磁盘状态，全量并行跑时会被机器上的浏览器状态带偏，偶发失败）。
+- **真机验证**（DSH Desktop 0.3.0-rc.2，`127.0.0.1:56140`）：此前用 `ego_navigate` 打开是「连接到此 Host」登录页；`ego_dsh_open` 返回 `{ok:true}`、`page.url = "http://127.0.0.1:56140/"`、`title = "DeepSeek Harness"`，可直接看到并操作已登录的 DSH Web，返回体不含 token。设置页实测：6 张分类卡片、逐个打开共 31 个控件；改值 → 卡片显示「1 项未保存」→ 关闭重开草稿仍在 → 放弃后回到原值；Esc / 遮罩 / × 均能关闭抽屉。
+
 ## [0.17.1-fix1] - 2026-12-14 — 吸收上游 v0.17.1（含 0.15.4–0.17.1）
 
 - 吸收上游 v0.15.4（macOS 孤儿浏览器回收、`browser.json` 缺失时 DevToolsActivePort 兜底、`ego_space_open` 会话空间描述修正）、v0.16.0（观察窗多页卡片、`toolProfile=auto` 按需注入工具、无头模式、DS Bot 右栏面板、darwin `ps -axww` 枚举）、v0.17.0（插件图标元信息修复、只读 `ego_tabs list` 不再拉起已停浏览器、设置页注册为宿主 section、`engines.dsh` 兼容声明）、v0.17.1（外部运行时官方 ego lite 桥兼容修复：只读 `list` 探活改走桥、外部运行时按需 pin 会话空间、运行时缺失归类 `BROWSER_DOWN`）。
